@@ -8,6 +8,7 @@ int run_tools_tests();
 int run_snapshot_consistency_tests();
 int run_db_transaction_tests();
 int run_symbol_summary_tests();
+int run_repo_summary_tests();
 
 int main() {
     int total = 0;
@@ -26,6 +27,9 @@ int main() {
 
     std::cout << "\n=== Symbol summary tests (SUM-01) ===\n";
     total += run_symbol_summary_tests();
+
+    std::cout << "\n=== Repository summary / knowledge revision tests (SUM-02) ===\n";
+    total += run_repo_summary_tests();
 
     std::cout << "\n=== Tools / server tests ===\n";
     total += run_tools_tests();

@@ -633,14 +633,51 @@ bool KnowledgeStore::init_schema() {
                    "dep_direction TEXT)");
 
     // Create summaries table
+    //
+    // file_id = 0 is the sentinel for a repository-level summary (see
+    // summary_store::store_repo_summary). `content_hash` is the version the
+    // claim is anchored to: files.content_hash for a file summary, and the
+    // repository knowledge revision (indexer::repo_knowledge_revision) for a
+    // repository summary — never repo_id (SUM-02: repo_id never changes, so
+    // anchoring to it made a repository summary valid forever).
+    //
+    // Provenance (SUM-04): who produced the text and whether anything
+    // verified it, mirrored from symbol_summaries. verification_state never
+    // holds 'stale' — staleness is expressed by is_valid plus the hash match,
+    // so the two channels cannot disagree.
     schema_tx.exec("CREATE TABLE IF NOT EXISTS summaries ("
                    "summary_id INTEGER PRIMARY KEY AUTOINCREMENT, "
                    "file_id INTEGER NOT NULL, "
                    "content_hash TEXT NOT NULL, "
                    "summary_text TEXT NOT NULL, "
+                   "model_version TEXT, "
+                   "prompt_version TEXT, "
+                   "verification_state TEXT DEFAULT 'unverified', "
                    "created_at TEXT NOT NULL, "
                    "invalidated_at TEXT, "
                    "is_valid INTEGER DEFAULT 1)");
+
+    // Migration: older databases lack the provenance columns on the
+    // file/repository summaries (SUM-04 completion) — symbol_summaries already
+    // carried them since SUM-01. Nothing is backfilled and nothing is assumed:
+    // a stored row with no provenance keeps no model/prompt claim (NULL), and
+    // its verification_state defaults to 'unverified' exactly like a freshly
+    // written one. The ADD COLUMN statements commit with the rest of the schema
+    // transaction (DB-01), the same shape as the files/symbols migrations.
+    {
+        auto summary_cols = query("PRAGMA table_info(summaries)");
+        bool has_model = false, has_prompt = false, has_verification = false;
+        for (const auto& c : summary_cols) {
+            if (c.size() >= 2 && c[1] == "model_version") has_model = true;
+            if (c.size() >= 2 && c[1] == "prompt_version") has_prompt = true;
+            if (c.size() >= 2 && c[1] == "verification_state") has_verification = true;
+        }
+        if (!has_model) schema_tx.exec("ALTER TABLE summaries ADD COLUMN model_version TEXT");
+        if (!has_prompt) schema_tx.exec("ALTER TABLE summaries ADD COLUMN prompt_version TEXT");
+        if (!has_verification) {
+            schema_tx.exec("ALTER TABLE summaries ADD COLUMN verification_state TEXT DEFAULT 'unverified'");
+        }
+    }
 
     // Create symbol_summaries table (SUM-01)
     //

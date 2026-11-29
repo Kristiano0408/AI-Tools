@@ -402,16 +402,20 @@ Match per identità del simbolo, mai per pattern SQL (PAR-03): prima match **esa
 
 ## `src/engine/summary_store.cpp` — namespace `summary_store`
 
-### `store_file_summary(store, repo_id, file_path, summary)`
-1. Recupera `file_id` e `content_hash` del file (se non indicizzato → no-op).
-2. UPDATE: riassunti validi precedenti → `is_valid=0, invalidated_at=now`.
-3. INSERT nuovo riassunto associato all'hash corrente, `is_valid=1`.
+### `store_file_summary(store, repo_id, file_path, summary, model_version, prompt_version)`
+1. Recupera `file_id` e `content_hash` del file live (se non indicizzato → false).
+2. In una transazione DB-01 invalida le righe valide precedenti e inserisce il nuovo claim con `model_version`, `prompt_version`, `verification_state="unverified"`, `created_at` e `is_valid=1`.
 
 ### `get_file_summary(store, repo_id, file_path)`
-Solo riassunti con `is_valid=1` **E** `s.content_hash = f.content_hash` (validità hash-driven automatica), più recente. Vuoto = nessuno o stale.
+La riga è servita solo se `is_valid=1`, il suo `content_hash` coincide con quello del record file live **e** l'hash dei byte su disco coincide con l'indice. Le righe reaped con anchor corrente rispondono `summary_invalidated` e restano non servite finché una reindicizzazione non le riabilita; un anchor diverso risponde `stale_file_content`. Il risultato `FileSummaryInfo` conserva hash, provenienza e timestamp anche quando il testo non è servito.
 
 ### `store_repo_summary` / `get_repo_summary`
-Riassunti repository-level con sentinella `file_id=0` e `content_hash=repo_id`.
+Riassunti repository-level con sentinella `file_id=0` e `content_hash=knowledge_revision`, mai `repo_id`. `indexer::repo_knowledge_revision()` calcola SHA-256 su una serializzazione canonica dei record `files` live ordinati per path e hash; una scansione che aggiorna solo `content_verified_at`, i flag stale o le dipendenze senza cambiare i record file non muove la revisione. Aggiunta, modifica o tombstone di file la cambia; nessun record live produce revisione vuota e la scrittura è rifiutata. La misura avviene a ogni lettura/scrittura, senza `ensure_repo_indexed()`: `index_coverage` accompagna la revisione e segnala separatamente quanto l'indice corrisponde al disco. Una claim di un'altra revisione risponde `stale_repository_knowledge` senza servirne il testo; tornando a una revisione storica, il claim corrispondente rivive.
+
+### `namespace summary_status`
+Stati comuni di file/repository: `ok`, `no_summary`, `stale_file_content`, `stale_repository_knowledge`, `summary_invalidated`, `no_indexed_records`, `file_not_indexed`, `storage_failure`, `read_failed`. I fallimenti di query non vengono confusi con una ricerca senza righe; il testo superseduto o invalidato non viene restituito.
+
+Le righe `summaries` conservano `model_version`, `prompt_version`, `verification_state` (inizialmente `unverified`) e `created_at`; la migrazione aggiunge le colonne mancanti senza inventare provenienza per righe legacy. Un anchor legacy `content_hash=repo_id` viene segnalato stale e non servito.
 
 ### Stato di una lettura per simbolo (SUM-01)
 `namespace symbol_status` — ogni valore è uno stato reale, mai la stand-in di un altro (lezione IDX-04 applicata alla conoscenza): `kOk="ok"`, `kNone="no_summary"`, `kStaleBody="stale_symbol_body"`, `kStaleFile="stale_file_index"`, `kAmbiguous="ambiguous_symbol"`, `kNotFound="symbol_not_indexed"`, `kNoFile="file_not_indexed"`.

@@ -7,18 +7,104 @@
 
 namespace summary_store {
 
-// Generate and store summary (or repository summary). Returns false when the
-// write failed (file not in the index, or the store rejected/failed the
-// insert): callers should check the result so a failed insert is never
-// reported to the agent as a stored summary (DB-01).
-bool store_file_summary(knowledge_store::KnowledgeStore& store, const std::string& repo_id, const std::string& file_path, const std::string& summary);
-bool store_repo_summary(knowledge_store::KnowledgeStore& store, const std::string& repo_id, const std::string& summary);
+// ---------------------------------------------------------------------------
+// File-level and repository-level summaries (aggregate knowledge)
+//
+// Both levels are claims anchored to a VERSION, never to an identity:
+//   - a file summary is anchored to files.content_hash (the hash of the bytes
+//     the index derived its knowledge from);
+//   - a repository summary is anchored to the repository knowledge revision
+//     (indexer::repo_knowledge_revision): a hash of every live file record's
+//     content_hash. repo_id is NOT a version (SUM-02): it never changes, so a
+//     row keyed on it stayed readable forever, long after the files, symbols
+//     and dependencies it described had moved on.
+//
+// Read validity is therefore always "stored hash == current hash", the same
+// rule as get_symbol_summary()'s body_hash. Provenance (SUM-04) is recorded on
+// every row: which model and prompt version produced the text, and whether
+// anything verified it.
+// ---------------------------------------------------------------------------
+
+// Why a read returned no text. Each value is a real state, never a stand-in for
+// another: 'nothing stored' and 'a claim exists but describes different
+// bytes' must stay distinguishable (the IDX-04 rule applied to knowledge).
+namespace summary_status {
+inline constexpr const char* kOk = "ok";                             // text returned
+inline constexpr const char* kNone = "no_summary";                   // nothing stored at this level
+inline constexpr const char* kStaleFile = "stale_file_content";      // a file claim describes another version of the file
+inline constexpr const char* kStaleRepo = "stale_repository_knowledge"; // a repo claim describes another knowledge revision
+inline constexpr const char* kNoRecords = "no_indexed_records";      // nothing to anchor a repository claim to
+inline constexpr const char* kNoFile = "file_not_indexed";           // the file has no live index record to attach a claim to
+inline constexpr const char* kInvalidated = "summary_invalidated";   // a claim matching today's content exists but a
+                                                                     // reap invalidated it: not served until the next
+                                                                     // re-index revalidates it
+inline constexpr const char* kWriteFailed = "storage_failure";       // nothing was applied (DB-01)
+inline constexpr const char* kReadFailed = "read_failed";            // the stored claim could not be read
+}
+
+struct FileSummaryInfo {
+    std::string status = summary_status::kNone;
+    std::string file_path;
+    std::string content_hash;     // hash the readable claim is keyed to live against
+    std::string stored_hash;      // hash the stored row was written against (any validity)
+    std::string model_version;
+    std::string prompt_version;
+    std::string verification_state;
+    std::string created_at;
+    bool has_summary_row = false; // a stored row exists for this file (any validity)
+};
+
+struct RepoSummaryInfo {
+    std::string status = summary_status::kNone;
+    std::string knowledge_revision; // revision the readable claim is keyed to live against
+    std::string stored_revision;    // revision the stored row was written against (any validity)
+    std::string model_version;
+    std::string prompt_version;
+    std::string verification_state;
+    std::string created_at;
+    bool has_summary_row = false;   // a stored repository row exists (any validity)
+};
+
+// Store (or replace) a file's semantic summary, anchored to the content hash of
+// the file's live index record. Returns false when the write failed (file not in
+// the index, or the store rejected/failed the insert): callers should check the
+// result so a failed insert is never reported to the agent as a stored summary
+// (DB-01). model_version/prompt_version are optional provenance (SUM-04).
+bool store_file_summary(knowledge_store::KnowledgeStore& store, const std::string& repo_id,
+                        const std::string& file_path, const std::string& summary,
+                        const std::string& model_version = std::string(),
+                        const std::string& prompt_version = std::string());
+
+// Store a repository summary against the CURRENT knowledge revision
+// (indexer::repo_knowledge_revision). Returns false when nothing was applied
+// (DB-01): `out` then says why — no live records to anchor the claim to, the
+// revision could not be measured, or the write failed. On success `out->status`
+// is kOk and `out->knowledge_revision` is the revision the claim was written
+// against, which the caller must report (SUM-02).
+bool store_repo_summary(knowledge_store::KnowledgeStore& store, const std::string& repo_id,
+                        const std::string& summary,
+                        const std::string& model_version = std::string(),
+                        const std::string& prompt_version = std::string(),
+                        RepoSummaryInfo* out = nullptr);
 
 // Get file summary
-std::string get_file_summary(knowledge_store::KnowledgeStore& store, const std::string& repo_id, const std::string& file_path);
+std::string get_file_summary(knowledge_store::KnowledgeStore& store, const std::string& repo_id,
+                             const std::string& file_path);
+
+// Get file summary, with the reason a read returned nothing.
+std::string get_file_summary(knowledge_store::KnowledgeStore& store, const std::string& repo_id,
+                             const std::string& file_path, FileSummaryInfo& out);
 
 // Get repository summary
 std::string get_repo_summary(knowledge_store::KnowledgeStore& store, const std::string& repo_id);
+
+// Get repository summary, with the reason a read returned nothing. The returned
+// text is empty unless the stored claim is anchored to the revision the index
+// holds today; `out.knowledge_revision` is that revision, `out.stored_revision`
+// the one the stored row was written against, so a caller can report the drift
+// instead of returning superseded prose (SUM-02).
+std::string get_repo_summary(knowledge_store::KnowledgeStore& store, const std::string& repo_id,
+                             RepoSummaryInfo& out);
 
 // ---------------------------------------------------------------------------
 // SUM-01 — summaries per symbol

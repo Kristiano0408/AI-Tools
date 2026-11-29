@@ -385,6 +385,82 @@ int run_db_transaction_tests() {
               "recovery: the new summary replaced the old one");
     }
 
+    // The repository-level write (SUM-02) is the same upsert shape inside one
+    // transaction, so it needs its own fault coverage: the UPDATE-then-INSERT-if-
+    // nothing-changed pair must cancel together, leaving the claim written for
+    // another revision untouched and still readable.
+    std::cout << "[repository summary write is transactional (SUM-02 / DB-01)]\n";
+    {
+        std::string repo_root = (tmp / "fault-repo-summary").string();
+        fs::create_directories(repo_root);
+        repository::RepoInfo repo = repository::get_or_create_repository(repo_root);
+        knowledge_store::KnowledgeStore store;
+        check(store.open(repo.db_path), "store opens");
+
+        std::string path = repo_root + "/unit.cpp";
+        write_file(path, kV1);
+        indexer::index_snapshot(store, path, repo.repo_id, kV1);
+
+        summary_store::RepoSummaryInfo first;
+        check(summary_store::store_repo_summary(store, repo.repo_id, "first overview",
+                                                "model-A", "prompt-1", &first),
+              "baseline repository summary stores");
+        check(first.status == summary_store::summary_status::kOk, "baseline write reports ok");
+        const std::string rev_first = first.knowledge_revision;
+
+        // The UPDATE half fails: the paired INSERT must not land either, and the
+        // claim already stored for this revision must keep its text.
+        store.set_sql_fault("UPDATE summaries SET summary_text = ?", SQLITE_CONSTRAINT, 1);
+        summary_store::RepoSummaryInfo upd_fail;
+        bool upd_stored = summary_store::store_repo_summary(store, repo.repo_id, "second overview",
+                                                           "model-B", "", &upd_fail);
+        store.clear_sql_fault();
+        check(!upd_stored, "a failing repository summary write reports false");
+        check(upd_fail.status == summary_store::summary_status::kWriteFailed,
+              "the failure is reported as a storage failure, not as 'nothing stored'");
+        summary_store::RepoSummaryInfo after_upd;
+        check(summary_store::get_repo_summary(store, repo.repo_id, after_upd) == "first overview" &&
+                  after_upd.status == summary_store::summary_status::kOk,
+              "the previous claim for the same revision is intact after the rolled-back write");
+        check(row_int(store, "SELECT COUNT(*) FROM summaries WHERE file_id = 0") == 1,
+              "a rolled-back write left no partial row behind");
+        check(row_int(store, "SELECT COUNT(*) FROM summaries WHERE model_version = 'model-B'") == 0,
+              "the failed provenance was not applied");
+
+        // The INSERT half fails (a claim for another revision is being written):
+        // same guarantee — nothing applied, nothing half-written.
+        write_file(path, kV2);
+        indexer::index_snapshot(store, path, repo.repo_id, kV2);
+        store.set_sql_fault("INSERT INTO summaries", SQLITE_CONSTRAINT, 1);
+        summary_store::RepoSummaryInfo ins_fail;
+        bool ins_stored = summary_store::store_repo_summary(store, repo.repo_id, "third overview",
+                                                            "model-C", "", &ins_fail);
+        store.clear_sql_fault();
+        check(!ins_stored, "a failing INSERT half of the repository summary write reports false");
+        check(ins_fail.status == summary_store::summary_status::kWriteFailed,
+              "the INSERT failure is reported as a storage failure");
+        check(row_int(store, "SELECT COUNT(*) FROM summaries WHERE file_id = 0") == 1,
+              "no partial claim landed for the new revision");
+        check(row_int(store, "SELECT COUNT(*) FROM summaries WHERE file_id = 0 AND content_hash = ?",
+                      {rev_first}) == 1,
+              "only the first claim exists: it stayed in its transaction");
+        summary_store::RepoSummaryInfo still_first;
+        check(summary_store::get_repo_summary(store, repo.repo_id, still_first) == "" &&
+                  still_first.status == summary_store::summary_status::kStaleRepo &&
+                  still_first.stored_revision == rev_first,
+              "the intact claim is reported stale against the new revision, never lost");
+
+        // Recovery: with the fault removed the write for the current revision lands.
+        summary_store::RepoSummaryInfo fixed;
+        check(summary_store::store_repo_summary(store, repo.repo_id, "fourth overview",
+                                                "model-D", "", &fixed),
+              "repository summary write succeeds after the fault is removed");
+        check(summary_store::get_repo_summary(store, repo.repo_id, still_first) == "fourth overview" &&
+                  still_first.status == summary_store::summary_status::kOk &&
+                  still_first.knowledge_revision == fixed.knowledge_revision,
+              "recovery: the new claim is the one the current revision serves");
+    }
+
     // ---- Fault injection hook itself is inert/safe ----
     std::cout << "[fault hook is inert when unset and scoped when set]\n";
     {

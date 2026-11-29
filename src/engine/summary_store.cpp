@@ -1,11 +1,63 @@
 #include "engine/summary_store.h"
 #include "engine/content_hasher.h"
+#include "engine/indexer.h"
 #include "utils/file_utils.h"
 #include <iostream>
 #include <unordered_map>
 #include <unordered_set>
 
 namespace summary_store {
+
+namespace {
+
+// Newest row for one (file_id, is_valid) shape, with its provenance columns.
+// Reads both valid and invalid rows: a stored-but-invalid claim still has to be
+// reported as stale rather than as missing (summary_status), and the caller
+// decides which of the two applies.
+//
+// Sets `read_failed` when the read itself failed — an empty result then means
+// 'unknown', never 'nothing stored'.
+bool newest_summary_row(knowledge_store::KnowledgeStore& store, const std::string& file_id,
+                        const std::string& anchor, std::vector<std::string>& row_out,
+                        bool& read_failed) {
+    // anchor == "" means "any version this level ever claimed": needed to tell
+    // 'nothing was ever stored here' apart from 'a claim exists but describes
+    // another version'.
+    auto rows = anchor.empty()
+        ? store.query(
+              "SELECT summary_text, content_hash, model_version, prompt_version, "
+              "verification_state, created_at, is_valid FROM summaries "
+              "WHERE file_id = ? ORDER BY is_valid DESC, summary_id DESC LIMIT 1",
+              file_id)
+        : store.query(
+              "SELECT summary_text, content_hash, model_version, prompt_version, "
+              "verification_state, created_at, is_valid FROM summaries "
+              "WHERE file_id = ? AND content_hash = ? "
+              "ORDER BY is_valid DESC, summary_id DESC LIMIT 1",
+              file_id, anchor);
+    if (rows.empty() && store.last_query_failed()) {
+        read_failed = true;
+        return false;
+    }
+    if (rows.empty()) return false;
+    row_out = rows[0];
+    return true;
+}
+
+void fill_provenance(const std::vector<std::string>& row, std::string& summary_text,
+                     std::string& model_version, std::string& prompt_version,
+                     std::string& verification_state, std::string& created_at) {
+    if (row.size() > 0) summary_text = row[0];
+    if (row.size() > 2) model_version = row[2];
+    if (row.size() > 3) prompt_version = row[3];
+    if (row.size() > 4) verification_state = row[4];
+    if (row.size() > 5) created_at = row[5];
+    // Rows written before SUM-04 carry no provenance: reported as absent, and
+    // verification_state defaults to the same 'unverified' a fresh write sets.
+    if (verification_state.empty()) verification_state = "unverified";
+}
+
+} // namespace
 
 // Store (or replace) a file's semantic summary.
 //
@@ -16,9 +68,11 @@ namespace summary_store {
 // that does have knowledge, and the agent would regenerate (or lose) it for a
 // failure that was really a write error. Returns false when nothing was
 // applied: the caller must not report a stored summary on false.
-bool store_file_summary(knowledge_store::KnowledgeStore& store, const std::string& repo_id, const std::string& file_path, const std::string& summary) {
+bool store_file_summary(knowledge_store::KnowledgeStore& store, const std::string& repo_id,
+                        const std::string& file_path, const std::string& summary,
+                        const std::string& model_version, const std::string& prompt_version) {
     auto file_rows = store.query(
-        "SELECT file_id, content_hash FROM files WHERE repo_id = ? AND path = ?",
+        "SELECT file_id, content_hash FROM files WHERE repo_id = ? AND path = ? AND is_deleted = 0",
         repo_id, file_path
     );
     if (file_rows.empty()) {
@@ -41,9 +95,10 @@ bool store_file_summary(knowledge_store::KnowledgeStore& store, const std::strin
     );
 
     tx.exec(
-        "INSERT INTO summaries (file_id, content_hash, summary_text, created_at, is_valid) "
-        "VALUES (?, ?, ?, datetime('now'), 1)",
-        file_id, content_hash, summary
+        "INSERT INTO summaries (file_id, content_hash, summary_text, model_version, "
+        "prompt_version, verification_state, created_at, is_valid) "
+        "VALUES (?, ?, ?, ?, ?, 'unverified', datetime('now'), 1)",
+        file_id, content_hash, summary, model_version, prompt_version
     );
 
     if (!tx.commit()) {
@@ -54,49 +109,240 @@ bool store_file_summary(knowledge_store::KnowledgeStore& store, const std::strin
     return true;
 }
 
-std::string get_file_summary(knowledge_store::KnowledgeStore& store, const std::string& repo_id, const std::string& file_path) {
-    auto rows = store.query(
-        "SELECT s.summary_text, s.content_hash FROM summaries s "
-        "JOIN files f ON f.file_id = s.file_id "
-        "WHERE f.repo_id = ? AND f.path = ? AND s.is_valid = 1 "
-        "ORDER BY s.summary_id DESC LIMIT 1",
-        repo_id, file_path
-    );
-    if (rows.empty()) {
+// A file summary is readable only while it matches the CURRENT content: the
+// stored hash must equal the hash the live index record was derived from, which
+// in turn must equal the hash of the bytes on disk right now. The second leg is
+// what refuses a claim whose file changed outside the server before the next
+// re-index — the same double check a symbol summary applies to its body.
+std::string get_file_summary(knowledge_store::KnowledgeStore& store, const std::string& repo_id,
+                             const std::string& file_path, FileSummaryInfo& out) {
+    out = FileSummaryInfo{};
+    out.file_path = file_path;
+
+    auto file_rows = store.query(
+        "SELECT file_id, content_hash FROM files WHERE repo_id = ? AND path = ? AND is_deleted = 0",
+        repo_id, file_path);
+    if (file_rows.empty()) {
+        out.status = store.last_query_failed() ? summary_status::kReadFailed
+                                               : summary_status::kNoFile;
         return "";
     }
-    // A summary is only valid while it matches the current content hash of the file
-    std::string current_hash = content_hasher::compute_file_hash(file_path);
-    if (current_hash.empty() || current_hash != rows[0][1]) {
+    const std::string& file_id = file_rows[0][0];
+    const std::string& indexed_hash = file_rows[0][1];
+
+    bool read_failed = false;
+    std::vector<std::string> row;
+    if (!newest_summary_row(store, file_id, std::string(), row, read_failed)) {
+        out.status = read_failed ? summary_status::kReadFailed : summary_status::kNone;
         return "";
     }
-    return rows[0][0];
+    out.has_summary_row = true;
+    if (row.size() > 1) out.stored_hash = row[1];
+    {
+        // The newest claim of ANY version: provenance only here, since its text
+        // is not readable and must not leak into the returned value.
+        std::string unused_text;
+        fill_provenance(row, unused_text, out.model_version, out.prompt_version,
+                        out.verification_state, out.created_at);
+    }
+
+    // Newest claim for THIS version, if any. Whether it is readable depends on
+    // the same double check the symbol level applies (SUM-01): the hash says it
+    // still describes these exact bytes, the flag says nobody reaped the
+    // knowledge it belongs to. An anchor match whose row is_valid = 0 is a
+    // summary a cache invalidation or a tombstone reaped: it describes today's
+    // bytes but the index was marked unsettled around it, so it is reported as
+    // invalidated and left for the next re-index to revalidate (index_snapshot
+    // revalidates exactly this row shape), never served.
+    std::vector<std::string> current;
+    if (newest_summary_row(store, file_id, indexed_hash, current, read_failed)) {
+        const bool reaped = (current.size() > 6 && current[6] == "0");
+        std::string text;
+        fill_provenance(current, text, out.model_version, out.prompt_version,
+                        out.verification_state, out.created_at);
+        out.stored_hash = current.size() > 1 ? current[1] : out.stored_hash;
+
+        std::string disk_hash = content_hasher::compute_file_hash(file_path);
+        if (disk_hash.empty() || disk_hash != indexed_hash) {
+            // The indexed knowledge (and any claim attached to it) no longer
+            // describes the bytes on disk.
+            out.status = summary_status::kStaleFile;
+            return "";
+        }
+        if (reaped) {
+            out.status = summary_status::kInvalidated;
+            return "";
+        }
+
+        out.status = summary_status::kOk;
+        out.content_hash = indexed_hash;
+        return text;
+    }
+
+    // No claim anchored to this version exists: either the read failed (unknown,
+    // never 'nothing stored') or a claim exists only for another version.
+    out.status = read_failed ? summary_status::kReadFailed : summary_status::kStaleFile;
+    return "";
 }
 
-bool store_repo_summary(knowledge_store::KnowledgeStore& store, const std::string& repo_id, const std::string& summary) {
-    // Repository-level summaries are stored with file_id = 0 as a sentinel
-    // (DB-01: checked — a failed write must not read as a stored summary).
-    if (store.execute(
-            "INSERT INTO summaries (file_id, content_hash, summary_text, created_at, is_valid) "
-            "VALUES (0, ?, ?, datetime('now'), 1)",
-            repo_id, summary) != SQLITE_OK) {
-        std::cerr << "ai-tools: repository summary write failed (" << repo_id
-                  << "): " << store.get_error() << "\n";
+std::string get_file_summary(knowledge_store::KnowledgeStore& store, const std::string& repo_id,
+                             const std::string& file_path) {
+    FileSummaryInfo info;
+    return get_file_summary(store, repo_id, file_path, info);
+}
+
+// Repository-level summaries are stored with file_id = 0 as a sentinel and are
+// anchored to the repository KNOWLEDGE REVISION (indexer::repo_knowledge_revision)
+// — never to repo_id. Anchoring to repo_id (the old shape) made the claim
+// unreadable-proof: repo_id is a stable identity that never changes, so a
+// summary written once stayed valid through any change of files, symbols or
+// dependencies it described (SUM-02).
+//
+// Read validity is hash-driven like the other levels, which is also what makes
+// invalidation implicit: no write path has to remember to invalidate this row,
+// and a repository whose content reverts to a previously summarized state
+// revalidates that claim automatically (the same hash-driven revival
+// index_snapshot applies to file and symbol summaries).
+bool store_repo_summary(knowledge_store::KnowledgeStore& store, const std::string& repo_id,
+                        const std::string& summary, const std::string& model_version,
+                        const std::string& prompt_version, RepoSummaryInfo* out) {
+    auto report = [&](const std::string& status, const std::string& revision) {
+        if (!out) return;
+        out->status = status;
+        out->knowledge_revision = revision;
+    };
+
+    if (summary.empty()) {
+        std::cerr << "ai-tools: repository summary write refused (" << repo_id
+                  << "): empty summary text\n";
+        report(summary_status::kWriteFailed, std::string());
         return false;
     }
+
+    bool revision_failed = false;
+    std::string revision = indexer::repo_knowledge_revision(store, repo_id, revision_failed);
+    if (revision_failed) {
+        std::cerr << "ai-tools: cannot measure the knowledge revision to attach a repository "
+                  << "summary to (" << repo_id << "): " << store.get_error() << "\n";
+        report(summary_status::kReadFailed, std::string());
+        return false;
+    }
+    if (revision.empty()) {
+        // Nothing indexed: there is no knowledge version this claim could be a
+        // summary OF. Refusing is the honest answer (a claim anchored to an
+        // empty revision would be readable only until the first file landed).
+        report(summary_status::kNoRecords, std::string());
+        return false;
+    }
+
+    // DB-01: one verified transaction, written in place so the claim for a
+    // given revision is a single row (UPDATE then INSERT-if-nothing-changed, the
+    // same upsert shape index_snapshot uses for file records). Re-writing a
+    // summary for the same revision replaces it instead of stacking duplicates.
+    knowledge_store::KnowledgeStore::Transaction tx(store, "store_repo_summary");
+    if (tx.begin_failed()) {
+        report(summary_status::kWriteFailed, revision);
+        return false;
+    }
+
+    tx.exec(
+        "UPDATE summaries SET summary_text = ?, model_version = ?, prompt_version = ?, "
+        "verification_state = 'unverified', created_at = datetime('now'), invalidated_at = NULL, "
+        "is_valid = 1 WHERE file_id = 0 AND content_hash = ?",
+        summary, model_version, prompt_version, revision);
+    tx.exec(
+        "INSERT INTO summaries (file_id, content_hash, summary_text, model_version, "
+        "prompt_version, verification_state, created_at, is_valid) "
+        "SELECT 0, ?, ?, ?, ?, 'unverified', datetime('now'), 1 WHERE (SELECT changes()) = 0",
+        revision, summary, model_version, prompt_version);
+
+    if (!tx.commit()) {
+        std::cerr << "ai-tools: repository summary write rolled back (" << repo_id
+                  << "): " << tx.error() << "\n";
+        report(summary_status::kWriteFailed, revision);
+        return false;
+    }
+    report(summary_status::kOk, revision);
     return true;
 }
 
-std::string get_repo_summary(knowledge_store::KnowledgeStore& store, const std::string& repo_id) {
-    auto rows = store.query(
-        "SELECT summary_text FROM summaries WHERE file_id = 0 AND content_hash = ? AND is_valid = 1 "
-        "ORDER BY summary_id DESC LIMIT 1",
-        repo_id
-    );
-    if (rows.empty()) {
+std::string get_repo_summary(knowledge_store::KnowledgeStore& store, const std::string& repo_id,
+                             RepoSummaryInfo& out) {
+    out = RepoSummaryInfo{};
+
+    bool revision_failed = false;
+    std::string revision = indexer::repo_knowledge_revision(store, repo_id, revision_failed);
+    if (revision_failed) {
+        out.status = summary_status::kReadFailed;
         return "";
     }
-    return rows[0][0];
+    out.knowledge_revision = revision;
+    if (revision.empty()) {
+        // No live records: no knowledge to have a summary of, and nothing a
+        // stored claim could match today. Distinguish 'nothing indexed' from
+        // 'a summary exists but is outdated' by reading the newest claim too.
+        bool read_failed = false;
+        std::vector<std::string> any;
+        if (newest_summary_row(store, "0", std::string(), any, read_failed) && !any.empty()) {
+            out.has_summary_row = true;
+            if (any.size() > 1) out.stored_revision = any[1];
+            std::string unread_text; // a superseded claim's text is provenance-only, never served
+            fill_provenance(any, unread_text, out.model_version, out.prompt_version,
+                            out.verification_state, out.created_at);
+            out.status = summary_status::kStaleRepo;
+        } else {
+            out.status = read_failed ? summary_status::kReadFailed : summary_status::kNoRecords;
+        }
+        return "";
+    }
+
+    // The readable claim is the newest one anchored to the revision the index
+    // holds today. A row anchored elsewhere describes a superseded state of the
+    // repository and is reported as stale, never served.
+    bool read_failed = false;
+    std::vector<std::string> current;
+    if (newest_summary_row(store, "0", revision, current, read_failed)) {
+        out.has_summary_row = true;
+        out.stored_revision = current.size() > 1 ? current[1] : revision;
+        if (current.size() > 6 && current[6] == "0") {
+            // A claim for today's revision that some reap marked invalid: same
+            // double gate the file and symbol levels apply — the anchor matches
+            // but the flag says the knowledge around it was invalidated. Not
+            // served; reported so the caller can regenerate or re-scan.
+            std::string unread_text;
+            fill_provenance(current, unread_text, out.model_version, out.prompt_version,
+                            out.verification_state, out.created_at);
+            out.status = summary_status::kInvalidated;
+            return "";
+        }
+        std::string text;
+        fill_provenance(current, text, out.model_version, out.prompt_version,
+                        out.verification_state, out.created_at);
+        out.status = summary_status::kOk;
+        return text;
+    }
+    if (read_failed) {
+        out.status = summary_status::kReadFailed;
+        return "";
+    }
+
+    std::vector<std::string> any;
+    if (newest_summary_row(store, "0", std::string(), any, read_failed) && !any.empty()) {
+        out.has_summary_row = true;
+        if (any.size() > 1) out.stored_revision = any[1];
+        std::string unread_text; // a superseded claim's text is provenance-only, never served
+        fill_provenance(any, unread_text, out.model_version, out.prompt_version,
+                        out.verification_state, out.created_at);
+        out.status = summary_status::kStaleRepo; // a claim exists; it describes another revision
+        return "";
+    }
+    out.status = read_failed ? summary_status::kReadFailed : summary_status::kNone;
+    return "";
+}
+
+std::string get_repo_summary(knowledge_store::KnowledgeStore& store, const std::string& repo_id) {
+    RepoSummaryInfo info;
+    return get_repo_summary(store, repo_id, info);
 }
 
 // ===========================================================================

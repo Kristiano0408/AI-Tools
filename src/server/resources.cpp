@@ -258,9 +258,13 @@ void enumerate_repo(const repository::RepoInfo& repo, std::vector<json>& out) {
                                " (files, symbols, dependency counts, index status)",
                                "application/json", -1, 0.9));
 
+    // The repository summary resource is listed only while the stored claim is
+    // anchored to the knowledge revision the index holds today (SUM-02): a
+    // superseded overview is not knowledge an agent should be offered as readable.
     if (!summary_store::get_repo_summary(store, repo.repo_id).empty()) {
         out.push_back(make_resource("repo://" + repo.repo_id + "/summary", repo.name + " summary",
-                                    "Stored semantic summary of repository " + repo.name,
+                                    "Stored semantic summary of repository " + repo.name +
+                                    " (current for the knowledge version the index holds today)",
                                     "text/markdown", -1, 0.9));
     }
 
@@ -398,21 +402,59 @@ json read_repo_summary(const repository::RepoInfo& repo, knowledge_store::Knowle
     std::string summary;
     std::string uri;
     if (rel.empty()) {
-        summary = summary_store::get_repo_summary(store, repo.repo_id);
         uri = "repo://" + repo.repo_id + "/summary";
-        if (summary.empty())
+        summary_store::RepoSummaryInfo info;
+        summary = summary_store::get_repo_summary(store, repo.repo_id, info);
+        if (summary.empty()) {
+            // Every state gets its own message: a superseded claim, a missing
+            // claim, and an unreadable claim are different situations with
+            // different recovery steps (SUM-02 / IDX-04 honesty rule).
+            if (info.status == summary_store::summary_status::kStaleRepo)
+                throw resource_error(-32002,
+                                     "Stored repository summary for " + repo.repo_id +
+                                         " is stale: it was written at knowledge revision " +
+                                         info.stored_revision + ", the index now stands at " +
+                                         info.knowledge_revision + ". Regenerate it with the summary "
+                                         "tool (repo_id, no file_path, write).");
+            if (info.status == summary_store::summary_status::kNoRecords)
+                throw resource_error(-32002, "Repository " + repo.repo_id +
+                                                 " has no live indexed records to summarize "
+                                                 "(run the index tool first)");
+            if (info.status == summary_store::summary_status::kReadFailed)
+                throw resource_error(-32002, "The stored repository summary for " + repo.repo_id +
+                                                 " could not be read (storage failure)");
+            if (info.status == summary_store::summary_status::kInvalidated)
+                throw resource_error(-32002, "Stored repository summary for " + repo.repo_id +
+                                                 " matches the current knowledge revision but was invalidated "
+                                                 "by an index reap. Re-index the affected files or regenerate "
+                                                 "the summary before reading it.");
             throw resource_error(-32002, "No repository summary stored for " + repo.repo_id +
-                                            " (write one with the summary tool)");
+                                             " (write one with the summary tool)");
+        }
     } else {
         std::string abs = guarded_abs(repo, rel);
         if (abs.empty())
             throw resource_error(-32002, "Resource not found (path escapes repository root): " + rel);
-        summary = summary_store::get_file_summary(store, repo.repo_id, abs);
+        summary_store::FileSummaryInfo info;
+        summary = summary_store::get_file_summary(store, repo.repo_id, abs, info);
         uri = "repo://" + repo.repo_id + "/summary/" + encode_uri_path(rel);
-        if (summary.empty())
-            throw resource_error(-32002,
-                                 "No valid summary for " + rel +
-                                     " (missing, or stale for the current content hash)");
+        if (summary.empty()) {
+            if (info.status == summary_store::summary_status::kStaleFile)
+                throw resource_error(-32002,
+                                     "Stored summary for " + rel + " is stale: it describes content "
+                                         "hash " + info.stored_hash + ", the file now has different "
+                                         "content. Regenerate it with the summary tool.");
+            if (info.status == summary_store::summary_status::kInvalidated)
+                throw resource_error(-32002, "Stored summary for " + rel +
+                                                 " matches the current file content but was invalidated "
+                                                 "by an index reap. Re-index the file or regenerate the "
+                                                 "summary before reading it.");
+            if (info.status == summary_store::summary_status::kReadFailed)
+                throw resource_error(-32002, "The stored summary for " + rel +
+                                                 " could not be read (storage failure)");
+            throw resource_error(-32002, "No summary stored for " + rel +
+                                             " (write one with the summary tool)");
+        }
     }
 
     json content;

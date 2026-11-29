@@ -34,7 +34,8 @@ individuati, organizzandoli per priorità.
 | IDX-03 | Risolta                             | Consistenza        | Parser e calcolo hash leggono il file in momenti distinti |
 | IDX-04 | Risolto                             | Indicizzazione     | Freshness per contenuto e diagnostica esplicita se il gate resta stale dopo la scansione |
 | SUM-01 | Risolto                             | Knowledge store    | Le summary sono a livello di file, non di funzione/simbolo |
-| SUM-02 | Media                               | Knowledge store    | La repository summary non è legata a una versione effettiva dei contenuti |
+| SUM-02 | Risolto                             | Knowledge store    | La repository summary non è legata a una versione effettiva dei contenuti |
+| SUM-04 | Risolto                             | Knowledge store    | Summary senza provenienza, timestamp o stato di verifica esplicito |
 | MCP-01 | Media                               | Tool API           | Alcuni parametri dichiarati nello schema non vengono applicati |
 | MCP-02 | Media                               | Tool API           | La descrizione di alcune ricerche non corrisponde al comportamento effettivo |
 | MCP-03 | Media                               | Context efficiency | `file_content` restituisce il file intero se non vengono specificati intervalli |
@@ -563,6 +564,22 @@ hash aggregato dei contenuti rilevanti; - versione del grafo.
 Invalidare o rigenerare la summary quando cambiano i dati da cui
 dipende.
 
+> **Risolto (2026-11-28).** Le righe repository-level (`file_id=0`) sono
+> ancorate a `knowledge_revision`, SHA-256 deterministico dei record file
+> live (`path`, `content_hash`) ordinati, mai a `repo_id`. La revisione è
+> misurata a ogni lettura/scrittura; un repository senza record live non ha
+> revisione e non accetta summary. Le modifiche ai contenuti e i tombstone
+> cambiano l'anchor; una claim superseduta risponde
+> `stale_repository_knowledge` con anchor salvato e revisione corrente, senza
+> restituire testo. Se il contenuto torna a una revisione già riassunta, la
+> claim corrispondente rivive. Le letture non forzano una scansione: riportano
+> `index_coverage` separatamente, così la corrispondenza summary↔indice non è
+> confusa con indice↔filesystem. I dati legacy con `content_hash=repo_id` non
+> sono backfillati né considerati validi: restano storia stale finché una
+> summary viene rigenerata. Verifiche: `tests/test_repo_summary.cpp`, il blocco
+> MCP SUM-02 in `tests/test_tools.cpp` e fault injection DB-01 in
+> `tests/test_db_transactions.cpp`.
+
 ------------------------------------------------------------------------
 
 ## SUM-03 --- La generazione della summary è responsabilità dell'agente esterno
@@ -594,15 +611,20 @@ per automatizzare la generazione.
 
 **Priorità: Media, miglioramento progettuale**
 
-> **Parzialmente indirizzato (2026-11-27, con SUM-01).** Le righe
+> **Completato (2026-11-28; SUM-01 aveva già coperto il livello simbolo).** Le righe
 > `symbol_summaries` portano già `model_version`, `prompt_version`,
 > `hash esatto` (`body_hash` del contenuto analizzato), `created_at`,
 > `verification_state` (`unverified` alla scrittura) e la coppia di stati
 > `is_valid`/hash live: un'agente legge da una summary per simbolo se è
 > aggiornata, obsoleta o mai verificata, e lo stato `stale_symbol_body`
 > include le righe live da rileggere (recupero del sorgente previsto).
-> La provenienza equivalente sulle summary di **file** (`summaries`)
-> non è ancora stata aggiunta: resta da completare lì.
+> Anche le summary di **file** e **repository** in `summaries` portano ora
+> `model_version`, `prompt_version`, `verification_state` e `created_at`.
+> Il tool `summary` accetta/riporta la provenienza e le letture espongono
+> anchor, stato e timestamp; una claim non verificata resta esplicitamente
+> `unverified`. La migrazione aggiunge le colonne mancanti senza inventare
+> provenienza per le righe storiche. Regressioni in `tests/test_repo_summary.cpp`
+> e nel blocco MCP di `tests/test_tools.cpp`.
 
 Una summary generata da un LLM è una descrizione derivata, non una fonte
 di verità equivalente al codice.
@@ -929,7 +951,7 @@ problemi individuati.
 | T-04 | Eliminazione di un file e rimozione dei suoi simboli | Critica |
 | T-05 | Catena di dipendenze a tre o più livelli | Alta |
 | T-06 | Due summary distinte per due funzioni dello stesso file (DONE: `run_symbol_summary_tests`, SUM-01) | Alta |
-| T-07 | Repository summary dopo modifica dei sorgenti | Alta |
+| T-07 | Repository summary dopo modifica dei sorgenti (DONE: `run_repo_summary_tests`, SUM-02 MCP e revival per revisione) | Alta |
 | T-08 | Errore SQLite durante una transazione (DONE: `run_db_transaction_tests`) | Alta |
 | T-09 | Overload e metodi omonimi nel call graph | Media |
 | T-10 | Directory generate e regole `.gitignore` | Media |

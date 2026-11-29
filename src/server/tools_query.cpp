@@ -215,9 +215,18 @@ std::string handle_file_content(const ToolContext& ctx) {
         result["symbols"].push_back({{"name", s[0]}, {"type", s[1]}, {"start_line", std::stoi(s[2])}, {"end_line", std::stoi(s[3])}, {"scope", s[4]}});
     }
 
-    // Valid cached summary
-    std::string summary = summary_store::get_file_summary(store, repo_id, abs_path);
-    if (!summary.empty()) result["summary"] = summary;
+    // Valid cached summary, with its provenance (SUM-04): the text is DERIVED
+    // knowledge, attached to this file's content hash, so the reader must be able
+    // to tell how current and how verified it is instead of treating it as source.
+    summary_store::FileSummaryInfo summary_info;
+    std::string summary = summary_store::get_file_summary(store, repo_id, abs_path, summary_info);
+    if (!summary.empty()) {
+        result["summary"] = summary;
+        result["summary_state"] = summary_info.status;
+        result["summary_verification_state"] = summary_info.verification_state;
+        if (!summary_info.model_version.empty()) result["summary_model_version"] = summary_info.model_version;
+        if (!summary_info.prompt_version.empty()) result["summary_prompt_version"] = summary_info.prompt_version;
+    }
 
     // Content, optionally ranged
     int start_line = arguments.contains("start_line") ? arguments["start_line"].get<int>() : 1;

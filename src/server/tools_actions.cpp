@@ -115,33 +115,170 @@ std::string handle_summary(const ToolContext& ctx) {
             return tool_error("File is not indexable (unsupported type or unreadable); cannot attach a summary: " + file_path);
         }
 
+        const std::string model_version = arguments.contains("model_version")
+                                              ? arguments["model_version"].get<std::string>() : std::string();
+        const std::string prompt_version = arguments.contains("prompt_version")
+                                              ? arguments["prompt_version"].get<std::string>() : std::string();
+
         if (arguments.contains("write")) {
             // DB-01: store_file_summary is transactional and reports failure.
             // On false nothing was applied — reporting {"stored":true} would
             // make the agent believe a summary exists when it does not.
-            if (!summary_store::store_file_summary(store, repo_id, file_path, arguments["write"].get<std::string>()))
+            if (!summary_store::store_file_summary(store, repo_id, file_path,
+                                                   arguments["write"].get<std::string>(),
+                                                   model_version, prompt_version))
                 return tool_error("Failed to store summary for " + file_path +
                                   " (storage failure): the previous summary was not replaced.");
-            json written = {{"stored", true}, {"path", file_path}};
+            json written = {{"stored", true}, {"path", file_path},
+                            {"summary_status", summary_store::summary_status::kOk},
+                            // A write claims the text; nobody has verified it yet.
+                            {"verification_state", "unverified"}};
+            if (!model_version.empty()) written["model_version"] = model_version;
+            if (!prompt_version.empty()) written["prompt_version"] = prompt_version;
             attach_dependents_report(written, refresh);
             return tool_result(written);
         }
-        std::string summary = summary_store::get_file_summary(store, repo_id, file_path);
-        json read_out = {{"path", file_path}, {"summary", summary}, {"valid", !summary.empty()}};
+        summary_store::FileSummaryInfo info;
+        std::string summary = summary_store::get_file_summary(store, repo_id, file_path, info);
+        json read_out = {{"path", file_path},
+                         {"summary", summary},
+                         {"valid", !summary.empty()},
+                         {"summary_status", info.status}};
+        if (!summary.empty()) read_out["content_hash"] = info.content_hash;
+        if (!info.stored_hash.empty()) read_out["stored_content_hash"] = info.stored_hash;
+        if (info.has_summary_row) {
+            read_out["verification_state"] = info.verification_state;
+            read_out["created_at"] = info.created_at;
+            if (!info.model_version.empty()) read_out["model_version"] = info.model_version;
+            if (!info.prompt_version.empty()) read_out["prompt_version"] = info.prompt_version;
+        }
+        if (info.status == summary_store::summary_status::kOk) {
+            read_out["hint"] = "valid means this text describes the file's current content hash; it "
+                               "is derived knowledge, not the source. For per-function knowledge use "
+                               "the symbol_summary tool.";
+        } else if (info.status == summary_store::summary_status::kStaleFile) {
+            read_out["hint"] = "A stored summary exists but describes a different version of this "
+                               "file (stored_content_hash is not the file's current hash): re-read the "
+                               "file and store an updated summary, which re-attaches to the current "
+                               "content hash.";
+        } else if (info.status == summary_store::summary_status::kNone) {
+            read_out["hint"] = "No summary stored for this file yet: read it, then store one.";
+        } else if (info.status == summary_store::summary_status::kInvalidated) {
+            read_out["hint"] = "A stored summary matches this file's current content hash but a cache "
+                               "invalidation or a tombstone reaped it: it is not served until the next "
+                               "re-index of the file revalidates it. Call the index tool with file_path "
+                               "(or let a repository scan settle the index); the claim comes back without "
+                               "being rewritten. Storing a new summary also works and re-anchors it.";
+        } else if (info.status == summary_store::summary_status::kReadFailed) {
+            read_out["hint"] = "The stored summary could not be read (storage error): not the same as "
+                               "'no summary stored'. Retry after an index scan.";
+        }
         attach_dependents_report(read_out, refresh);
         return tool_result(read_out);
     }
 
+    // ---- repository-level summary (SUM-02) ----
+    //
+    // The claim is anchored to the repository KNOWLEDGE REVISION: a hash of every
+    // live file record's content_hash. repo_id is not a version (it never
+    // changes), so storing and re-verifying repo_id — the shape this tool used to
+    // have — kept a repository summary readable forever, whatever the files,
+    // symbols and dependencies it described had since become.
+    //
+    // What makes the state readable instead of guessable:
+    //   - knowledge_revision / stored_content_hash make the drift measurable;
+    //   - summary_status distinguishes 'nothing stored' from 'a claim exists that
+    //     describes a superseded revision' from 'nothing indexed yet' — the IDX-04
+    //     rule, an unreadable claim must never look like an empty result;
+    //   - index_coverage says whether that revision still describes the repository
+    //     ON DISK. A matching revision proves 'summary matches the index', not
+    //     'summary matches the filesystem', and the two are reported side by side
+    //     instead of one being assumed from the other. Repo summaries do not go
+    //     through the coverage gate on purpose: reading a stored overview must not
+    //     cost a full repository scan.
+    const std::string model_version = arguments.contains("model_version")
+                                          ? arguments["model_version"].get<std::string>() : std::string();
+    const std::string prompt_version = arguments.contains("prompt_version")
+                                          ? arguments["prompt_version"].get<std::string>() : std::string();
+
     if (arguments.contains("write")) {
+        summary_store::RepoSummaryInfo info;
         // DB-01: the repo summary write is checked: on failure nothing was
         // stored, and {"stored":true} would be a false claim.
-        if (!summary_store::store_repo_summary(store, repo_id, arguments["write"].get<std::string>()))
-            return tool_error("Failed to store repository summary for " + repo_id +
-                              " (storage failure): the summary was not saved.");
-        return tool_result(json{{"stored", true}});
+        if (!summary_store::store_repo_summary(store, repo_id, arguments["write"].get<std::string>(),
+                                               model_version, prompt_version, &info)) {
+            json failed = {{"stored", false},
+                           {"repo_id", repo_id},
+                           {"summary_status", info.status}};
+            if (info.status == summary_store::summary_status::kNoRecords) {
+                failed["hint"] = "The repository has no live indexed records, so there is no "
+                                 "knowledge version to summarize. Call the index tool with repo_id "
+                                 "first, then store the summary.";
+            } else if (info.status == summary_store::summary_status::kReadFailed) {
+                failed["hint"] = "The repository knowledge revision could not be measured (storage "
+                                 "error): nothing was written. Retry after an index scan.";
+            } else {
+                failed["hint"] = "Storage failure: the summary was not saved and no previous summary "
+                                 "was replaced. Retry.";
+            }
+            return tool_result(failed);
+        }
+        json written = {{"stored", true},
+                        {"repo_id", repo_id},
+                        {"summary_status", summary_store::summary_status::kOk},
+                        {"knowledge_revision", info.knowledge_revision},
+                        // A write claims the text; nobody has verified it yet.
+                        {"verification_state", "unverified"}};
+        if (!model_version.empty()) written["model_version"] = model_version;
+        if (!prompt_version.empty()) written["prompt_version"] = prompt_version;
+        report_index_coverage(store, repo_id, written);
+        written["hint"] = "read back with the summary tool (repo_id, no file_path, no write). The "
+                          "claim is valid exactly while knowledge_revision equals the revision the "
+                          "index holds, and becomes valid again if a previously summarized state of "
+                          "the repository returns. index_coverage says whether that revision still "
+                          "describes the repository on disk.";
+        return tool_result(written);
     }
-    std::string summary = summary_store::get_repo_summary(store, repo_id);
-    return tool_result(json{{"repo_id", repo_id}, {"summary", summary}, {"valid", !summary.empty()}});
+
+    summary_store::RepoSummaryInfo info;
+    std::string summary = summary_store::get_repo_summary(store, repo_id, info);
+    json read_out = {{"repo_id", repo_id},
+                     {"summary", summary},
+                     {"valid", !summary.empty()},
+                     {"summary_status", info.status},
+                     {"knowledge_revision", info.knowledge_revision}};
+    if (info.has_summary_row) {
+        read_out["stored_content_hash"] = info.stored_revision;
+        read_out["verification_state"] = info.verification_state;
+        read_out["created_at"] = info.created_at;
+        if (!info.model_version.empty()) read_out["model_version"] = info.model_version;
+        if (!info.prompt_version.empty()) read_out["prompt_version"] = info.prompt_version;
+    }
+    report_index_coverage(store, repo_id, read_out);
+    if (info.status == summary_store::summary_status::kOk) {
+        read_out["hint"] = "valid means this text describes the knowledge the index holds at "
+                           "knowledge_revision; it is derived knowledge, not the source. "
+                           "index_coverage says whether that revision still matches the repository on "
+                           "disk.";
+    } else if (info.status == summary_store::summary_status::kStaleRepo) {
+        read_out["hint"] = "A stored repository summary describes a SUPERSEDED knowledge version: it "
+                           "was written at stored_content_hash, the index now stands at "
+                           "knowledge_revision. The outdated text is not returned because it would "
+                           "misdescribe the repository. Read the repository overview (repo index "
+                           "resource, symbol_search, file_tree) and store an updated summary.";
+    } else if (info.status == summary_store::summary_status::kInvalidated) {
+        read_out["hint"] = "A stored repository summary matches the current knowledge revision but a "
+                           "reap in the index marked it invalid: it is not served until a repository "
+                           "scan or a file re-index settles the index again. Store an updated summary "
+                           "to make it readable now.";
+    } else if (info.status == summary_store::summary_status::kNone) {
+        read_out["hint"] = "No repository summary stored yet: read the repo index resource, then "
+                           "store one with the summary tool (repo_id, no file_path, write).";
+    } else if (info.status == summary_store::summary_status::kReadFailed) {
+        read_out["hint"] = "The stored summary or the knowledge revision could not be read (storage "
+                           "error): not the same as 'no summary stored'. Retry after an index scan.";
+    }
+    return tool_result(read_out);
 }
 
 // SUM-01 — summaries per symbol.

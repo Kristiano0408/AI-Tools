@@ -80,13 +80,18 @@ Regola di lettura:
 ```sql
 summary_id    INTEGER PRIMARY KEY AUTOINCREMENT
 file_id       INTEGER NOT NULL           -- 0 = sentinella riassunto repository-level
-content_hash  TEXT NOT NULL              -- hash del file alla scrittura (per repo: repo_id)
+content_hash  TEXT NOT NULL              -- hash file-level o knowledge_revision per file_id=0
 summary_text  TEXT NOT NULL
+model_version TEXT                       -- provenienza SUM-04 (facoltativa)
+prompt_version TEXT                      -- provenienza SUM-04 (facoltativa)
+verification_state TEXT DEFAULT 'unverified'
 created_at    TEXT NOT NULL
 invalidated_at TEXT
 is_valid      INTEGER DEFAULT 1
 ```
-Validità doppia: flag `is_valid` **e** join con `files.content_hash` corrente in `get_file_summary` — un riassunto è servito solo se l'hash combacia.
+Per una summary file-level `content_hash` è l'hash del file indicizzato; per la sentinella `file_id=0` è `knowledge_revision`, SHA-256 della sequenza canonica di `(path, content_hash)` di tutti i record file live ordinati per path. Non è `repo_id`: quest'ultimo è un'identità stabile, non una versione.
+
+Validità file-level doppia: `is_valid=1`, `content_hash = files.content_hash` e hash dei byte su disco uguale all'hash indicizzato. Una riga corrente reaped (`is_valid=0`) è `summary_invalidated`, non viene servita finché la reindicizzazione non la riabilita. Per repository summary la lettura misura la revisione live e serve solo la riga valida con anchor uguale; una revisione diversa è `stale_repository_knowledge`. La copertura dell'indice viene riportata separatamente e non attiva una scansione implicita.
 
 ### `symbol_summaries` (SUM-01)
 ```sql
@@ -161,7 +166,8 @@ Ogni artefatto cache porta con sé l'hash del contenuto al momento della creazio
 | `files` | `content_hash` | `needs_indexing()` confronta con hash a disco |
 | `symbols` | `content_hash_at_index` | ricreati quando il file è re-indicizzato |
 | `dependencies` | (per file) | ricreati quando il file è re-indicizzato |
-| `summaries` | `content_hash` | `get_file_summary` ritorna solo se `s.content_hash = f.content_hash` |
+| `summaries` file | `content_hash` | `is_valid=1`, hash uguale al record file e ai byte su disco |
+| `summaries` repository (`file_id=0`) | `knowledge_revision` | revisione corrente uguale all'anchor salvato e `is_valid=1`; `index_coverage` resta un segnale separato |
 | `symbol_summaries` | `body_hash` (hash del *corpo* del simbolo) | `get_symbol_summary` ritorna solo se `ss.body_hash` == hash live del corpo **e** `ss.is_valid = 1`; la validità del file è un prerequisito (`stale_file_index`) |
 
 Flusso di invalidazione (DEP-03: la propagazione vive nel motore, non negli handler):
@@ -221,3 +227,5 @@ ORDER BY start_line;
 `init_schema()` gestisce database creati con lo schema precedente (dove `repositories.repo_id` era `INTEGER AUTOINCREMENT`): rileva le colonne via `PRAGMA table_info` e migra. Un DB legacy con vecchie tabelle non è compatibile con le identità testuali: cancellare `~/.ai-tools` e ri-indicizzare.
 
 > **SUM-01 — migrazione pre-SUM-01.** Un database scritto prima di SUM-01 viene aperto e completato in posto: `PRAGMA table_info` aggiunge `symbols.qualified_name` / `symbols.body_hash` (nullable) e crea `symbol_summaries`. `qualified_name` viene backfillato con il separatore giusto per linguaggio (`.` per Python, `::` per gli altri, join su `files.language`); `body_hash` **non** viene backfillato: le righe simbolo pre-SUM-01 restano marcabili (`body_hash_verified: false` nell'inventario), e la decisione di validità resta hash-driven (un body non memorizzato non viene mai *assunto* valido). La prima ri-indicizzazione del file popola la colonna.
+
+> **SUM-02 / SUM-04 — migrazione delle summary.** `init_schema()` aggiunge a `summaries` le colonne mancanti `model_version`, `prompt_version` e `verification_state` dentro la transazione di schema; le righe esistenti non vengono backfillate con provenienza inventata e uno stato vuoto è letto come `unverified`. Le vecchie repository summary ancorate a `repo_id` restano nello storico, ma quell'identificatore non può coincidere con il digest esadecimale di una knowledge revision: vengono quindi riportate stale e non servite. L'agente può rigenerarle con il tool `summary`.

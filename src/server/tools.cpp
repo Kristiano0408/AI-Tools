@@ -82,13 +82,15 @@ std::string list_tools() {
         },
         {
             "name": "summary",
-            "description": "Read or write the semantic summary of a FILE or of a repository. After reading a file for the first time, write a summary (responsibility, architectural role, key symbols, dependencies): it is stored with the content hash and returned by file_content while valid; any re-indexing invalidates it automatically, including for files that include or import the changed file. Omit file_path for the repository-level summary. For per-function knowledge — the granularity that lets you answer a question about one symbol without reading its body — use the symbol_summary tool instead; the file summary is the aggregate level.",
+            "description": "Read or write the semantic summary of a FILE or of a repository, and report honestly whether that summary is CURRENT. File level: the summary is stored against the file's content_hash and served only while the indexed hash AND the bytes on disk still match it; any re-index invalidates it automatically, including for files that include or import the changed file. Repository level (omit file_path): the summary is stored against the repository KNOWLEDGE REVISION — a hash of every live file record's content_hash — and served only while that revision is unchanged; repo_id is never the version, so a repository summary cannot stay readable after the files, symbols or dependencies it described changed. A superseded claim is reported as summary_status=stale_repository_knowledge with stored_content_hash vs knowledge_revision, never served as text. Reads annotate index_coverage: a matching revision proves the summary matches the INDEX, and index_coverage says whether that revision still matches the repository ON DISK (reading a repository summary never triggers a scan). summary_status values: ok, no_summary, stale_file_content, stale_repository_knowledge, summary_invalidated, no_indexed_records, file_not_indexed, storage_failure, read_failed — a blocked read is always distinguishable from 'nothing stored'. model_version/prompt_version are provenance, recorded on writes and returned on reads; verification_state says whether anything verified the text. Re-writing a summary for the same version replaces it in place. Omit file_path for the repository level. For per-function knowledge — the granularity that lets you answer a question about one symbol without reading its body — use the symbol_summary tool instead; the file summary is the aggregate level.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "file_path": {"type": "string", "description": "File path (optional for repo summary)"},
                     "repo_id": {"type": "string", "description": "Repository ID"},
-                    "write": {"type": "string", "description": "Summary text to store (associates with current content hash)"}
+                    "write": {"type": "string", "description": "Summary text to store (attaches to the file's content hash, or to the repository knowledge revision when file_path is omitted)"},
+                    "model_version": {"type": "string", "description": "Provenance: model that produced the text (recorded, and returned on reads)"},
+                    "prompt_version": {"type": "string", "description": "Provenance: prompt/format version used (recorded, and returned on reads)"}
                 },
                 "required": ["repo_id"]
             }

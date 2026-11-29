@@ -102,6 +102,50 @@ struct UpdateReport {
 // repo_coverage() validates future repo-level queries against.
 FullScanResult index_repository(knowledge_store::KnowledgeStore& store, const std::string& repo_id);
 
+// ---------------------------------------------------------------------------
+// Repository knowledge revision (SUM-02)
+//
+// A deterministic hash of WHAT THE INDEX KNOWS about a repository right now:
+// the live (not tombstoned) file records, each contributed as its stored
+// content_hash. The repository summary is anchored to this value, exactly as
+// a file summary is anchored to files.content_hash and a symbol summary to
+// symbols.body_hash: reading it answers "does this claim still describe the
+// knowledge the index holds?", which is the question `file_id = 0` rows keyed
+// on repo_id could never answer (repo_id never changes).
+//
+// Determinism is the whole point, so the value is deliberately insensitive to
+// anything that does not change what the repository contains:
+//   - a re-index of unchanged content leaves it identical (content_hash
+//     unchanged);
+//   - the IDX-04 re-stamping of content_verified_at leaves it identical
+//     (a verification event, not a content event);
+//   - symbol re-insertion, body_hash recomputation and dependency-edge churn
+//     leave it identical (derived artifacts of unchanged files);
+//   - the transient `stale` flag is excluded (invalidation state, not
+//     knowledge: it would make the revision wobble in the middle of a scan).
+// It changes when content changes, a file is added, or a file is tombstoned.
+//
+// Not covered, on purpose: whether the index itself matches the filesystem.
+// That is coverage, answered by repo_coverage()/the coverage gate — this value
+// only proves "the claim matches the index". Callers that need both report
+// both (the summary tool emits knowledge_revision next to index_coverage).
+//
+// Returns "" and sets `query_failed` when the lookup failed; "" with
+// query_failed == false means the repository has no live records. Never a
+// silent stand-in for "empty" (the IDX-04 lesson applied to knowledge).
+std::string repo_knowledge_revision(knowledge_store::KnowledgeStore& store,
+                                    const std::string& repo_id, bool& query_failed);
+
+// Convenience form when the caller cannot tell an empty repository from a
+// failed read and wants the conservative answer: a failed read looks like
+// "no revision", i.e. nothing may be certified against it.
+inline std::string repo_knowledge_revision(knowledge_store::KnowledgeStore& store,
+                                           const std::string& repo_id) {
+    bool failed = false;
+    std::string revision = repo_knowledge_revision(store, repo_id, failed);
+    return failed ? std::string() : revision;
+}
+
 // Index a single file. This is a partial operation: it can never make the
 // index 'full' — only a completed index_repository() scan can (IDX-01).
 // Reads the file once and forwards the buffer to index_snapshot. Because

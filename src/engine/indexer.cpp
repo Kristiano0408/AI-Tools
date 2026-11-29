@@ -465,6 +465,76 @@ std::string coverage_name(IndexCoverage coverage) {
     return "not_indexed";
 }
 
+// SUM-02: the version a repository-level summary is anchored to.
+//
+// SHA-256 over a canonical serialization of the live file records: a version
+// tag, the repo_id, the record count, then one line per record as
+// "<path byte length> <path> <content_hash>". The length prefix makes the
+// encoding injective (a path containing spaces or newlines cannot be confused
+// with the record layout), and ordering by path makes it independent of
+// insertion order, so the same knowledge always hashes to the same value.
+//
+// What is deliberately left out, and why (see the header comment): the `stale`
+// flag (invalidation state, not knowledge — it flips mid-scan), symbols and
+// their body_hash, and dependency edges (all derivable from content hashes, so
+// including them would make the revision move on parser changes rather than on
+// repository changes). Tombstoned records are excluded the same way coverage
+// excludes them: a deleted file is a change in what the repository contains.
+std::string repo_knowledge_revision(knowledge_store::KnowledgeStore& store,
+                                    const std::string& repo_id, bool& query_failed) {
+    PERF_SCOPE("indexer.repo_knowledge_revision");
+    query_failed = false;
+
+    auto rows = store.query(
+        "SELECT path, content_hash FROM files WHERE repo_id = ? AND is_deleted = 0 "
+        "ORDER BY path, content_hash",
+        repo_id);
+    if (rows.empty() && store.last_query_failed()) {
+        // A failed read is not "the repository has no records": the caller must
+        // not certify a claim against a revision it never measured.
+        query_failed = true;
+        return "";
+    }
+    if (rows.empty()) {
+        // No live records: no knowledge version exists. Hashing an empty
+        // serialization would mint a value that looks like a version; "" is the
+        // honest answer, and callers (summary_store) refuse to anchor claims to
+        // nothing (kNoRecords).
+        return "";
+    }
+
+    std::string material = "ai-tools:repo-knowledge-revision:v1\n";
+    material += std::to_string(repo_id.size());
+    material += ' ';
+    material += repo_id;
+    material += '\n';
+    material += std::to_string(rows.size());
+    material += '\n';
+    for (const auto& row : rows) {
+        if (row.size() < 2) {
+            // A record whose path or hash could not be read: the revision would
+            // silently omit a live file, which is the wrong direction for a
+            // validity claim. Fail closed.
+            query_failed = true;
+            return "";
+        }
+        material += std::to_string(row[0].size());
+        material += ' ';
+        material += row[0];
+        material += ' ';
+        material += row[1];
+        material += '\n';
+    }
+
+    std::string revision = content_hasher::compute_string_hash(material);
+    if (revision.empty()) {
+        query_failed = true; // hashing failed: nothing may be certified
+        return "";
+    }
+    PERF_VALUE("indexer.repo_knowledge_revision.records", static_cast<int>(rows.size()));
+    return revision;
+}
+
 RepoScan scan_indexable_files(const std::string& root_path, int limit) {
     PERF_SCOPE("indexer.scan_indexable_files");
     RepoScan scan;

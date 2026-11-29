@@ -358,8 +358,11 @@ tools::call_tool("summary", args)
 │   ├── KnowledgeStore::execute(UPDATE summaries SET is_valid=0 WHERE file_id=? AND is_valid=1)
 │   └── KnowledgeStore::execute(INSERT summaries ... is_valid=1)
 ├── (file_path, read) → summary_store::get_file_summary(...)        → §6
-├── (repo + write)   → summary_store::store_repo_summary(...)  (sentinella file_id=0, content_hash=repo_id)
+├── (repo + write)   → summary_store::store_repo_summary(...)  (sentinella file_id=0, content_hash=knowledge_revision)
+│   └── indexer::repo_knowledge_revision(store, repo_id)       (SHA-256 dei record file live ordinati per path/hash)
 └── (repo, read)     → summary_store::get_repo_summary(...)
+    ├── indexer::repo_knowledge_revision(...)                 (stesso anchor; nessuna scansione filesystem)
+    └── report_index_coverage(...)                             (coverage esposta separatamente, senza gate)
 
 tools::call_tool("file_tree", args)
 └── lambda walk ricorsivo ⟲

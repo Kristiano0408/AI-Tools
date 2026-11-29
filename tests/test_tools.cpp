@@ -6,6 +6,7 @@
 #include "server/resources.h"
 #include "server/server.h"
 #include "server/workspace_roots.h"
+#include "engine/cache_manager.h"
 #include "engine/knowledge_store.h"
 #include "engine/repository.h"
 #include "engine/indexer.h"
@@ -338,6 +339,249 @@ int main() {
         json r = unwrap(tools::call_tool("file_tree", {{"path", repo_root}}), err);
         check(!err, "file_tree succeeds");
         check(r["tree"].size() == 3, "file_tree lists entries");
+    }
+
+    // ---- repository summary against the knowledge revision (SUM-02, MCP level)
+    //
+    // Isolated repository: the assertions below change what the repository
+    // contains (adding a file retires a summary), and the sample repository's
+    // content is relied on by the file/resource assertions around it.
+    {
+        bool err;
+        std::string sum_root = (tmp / "sum-repo").string();
+        fs::create_directories(sum_root);
+        write_file(sum_root + "/core.cpp", "int core_symbol() { return 1; }\n");
+
+        json indexed = unwrap(tools::call_tool("index", {{"path", sum_root}}), err);
+        check(!err, "summary fixture repository indexed");
+        std::string sum_id = indexed.value("repo_id", "");
+        check(!sum_id.empty(), "summary fixture reports its repo_id");
+
+        // Writing names the version the claim is anchored to, and reports the
+        // coverage of the index that measurement came from.
+        json w = unwrap(tools::call_tool("summary", {{"repo_id", sum_id},
+                                                     {"write", "one-core-symbol repository"},
+                                                     {"model_version", "test-model-1"},
+                                                     {"prompt_version", "test-prompt-2"}}), err);
+        check(!err && w.value("stored", false), "repository summary stored through the tool");
+        check(w.value("summary_status", "") == "ok", "the write reports the version it attached to");
+        std::string rev_written = w.value("knowledge_revision", "");
+        check(rev_written.size() == 64, "the write returns the knowledge revision it anchored to");
+        check(w.value("verification_state", "") == "unverified", "a stored claim starts unverified");
+        check(w.value("model_version", "") == "test-model-1" &&
+                  w.value("prompt_version", "") == "test-prompt-2",
+              "the tool records the provenance arguments it was given");
+        check(w.contains("index_coverage") &&
+                  w["index_coverage"].value("complete", false),
+              "the write annotates the coverage its revision was measured against");
+
+        json rd = unwrap(tools::call_tool("summary", {{"repo_id", sum_id}}), err);
+        check(!err && rd.value("summary", "") == "one-core-symbol repository" &&
+                  rd.value("valid", false) && rd.value("summary_status", "") == "ok",
+              "the repository summary reads back valid");
+        check(rd.value("knowledge_revision", "") == rev_written,
+              "the read reports the same revision the write anchored to");
+        check(rd.value("stored_content_hash", "") == rev_written,
+              "a valid claim's stored anchor is the current revision");
+        check(rd.value("model_version", "") == "test-model-1" &&
+                  rd.value("prompt_version", "") == "test-prompt-2" &&
+                  !rd.value("created_at", "").empty(),
+              "the read returns provenance and provenance timing");
+        check(rd.contains("index_coverage") && rd.contains("index_status"),
+              "the read annotates coverage next to the revision, without scanning");
+
+        // Reproducing the IDX-04 runtime shape through the tool layer: a file
+        // newer than its index stamps, bytes unchanged. The claim must survive.
+        auto core_path = fs::weakly_canonical(sum_root + "/core.cpp").string();
+        auto core_time = fs::last_write_time(core_path);
+        fs::last_write_time(core_path, fs::file_time_type::clock::now() + std::chrono::seconds(10));
+        json after_touch = unwrap(tools::call_tool("summary", {{"repo_id", sum_id}}), err);
+        check(!err && after_touch.value("valid", false) &&
+                  after_touch.value("summary_status", "") == "ok" &&
+                  after_touch.value("knowledge_revision", "") == rev_written,
+              "an mtime-only change leaves the repository summary valid (knowledge-driven freshness)");
+        fs::last_write_time(core_path, core_time);
+
+        // Resources while the claim is current: it is listable and readable.
+        json rl = resources::list({{"repo_id", sum_id}});
+        bool has_summary = false;
+        for (const auto& r : rl["resources"])
+            if (r["uri"] == "repo://" + sum_id + "/summary") has_summary = true;
+        check(has_summary, "the current repository summary is listed as a resource");
+        json rr = resources::read({{"uri", "repo://" + sum_id + "/summary"}});
+        check(rr["contents"][0]["text"].get<std::string>() == "one-core-symbol repository",
+              "the current summary is readable as a resource");
+
+        // The regression itself: ADDING a file is a change of the knowledge the
+        // summary described. The claim must become stale, and the envelope must
+        // be distinguishable from "no summary stored".
+        write_file(sum_root + "/extra.cpp", "int extra_symbol() { return 2; }\n");
+        json rescan = unwrap(tools::call_tool("index", {{"repo_id", sum_id}}), err);
+        check(!err, "the added file is picked up by a rescan");
+        json stale_read = unwrap(tools::call_tool("summary", {{"repo_id", sum_id}}), err);
+        check(!err, "a stale repository summary is still an ok tool call, not a tool error");
+        check(stale_read.value("summary", "") == "" && !stale_read.value("valid", true),
+              "superseded text is not served (it would misdescribe the repository)");
+        check(stale_read.value("summary_status", "") == "stale_repository_knowledge",
+              "the envelope states the claim is stale, distinguishable from 'nothing stored'");
+        std::string rev_now = stale_read.value("knowledge_revision", "");
+        check(rev_now.size() == 64 && rev_now != rev_written,
+              "the envelope names the current revision, different from the written anchor");
+        check(stale_read.value("stored_content_hash", "") == rev_written,
+              "the envelope names the anchor the stale claim was written at");
+        check(!stale_read.value("hint", "").empty(), "the envelope carries the recovery instruction");
+        check(stale_read.value("model_version", "") == "test-model-1" &&
+                  !stale_read.value("created_at", "").empty(),
+              "a stale claim still reports who wrote it and when");
+        check(stale_read.contains("index_coverage"), "the read annotates coverage");
+
+        // A repository with no indexed records cannot be summarized at all, and
+        // says why. The repository is registered through its own path (a path
+        // that does not exist would resolve to its parent directory, so create
+        // the directory first).
+        {
+            std::string empty_root = (tmp / "empty-registered").string();
+            fs::create_directories(empty_root);
+            json registered = unwrap(tools::call_tool("index", {{"path", empty_root}}), err);
+            check(!err, "empty repository registered for the no-records case");
+            json nowhere = unwrap(tools::call_tool("summary", {{"repo_id", registered.value("repo_id", "")},
+                                                               {"write", "text with no knowledge behind it"}}), err);
+            check(!nowhere.value("stored", true),
+                  "a repository with no indexed records cannot be summarized (nothing was applied)");
+            check(!err && nowhere.value("summary_status", "") == "no_indexed_records" &&
+                      !nowhere.value("hint", "").empty(),
+                  "the refusal names the reason and the next step (index first)");
+        }
+
+        // While the claim describes a superseded revision, the resource is
+        // neither offered in resources/list nor silently served by resources/read.
+        json rl_stale = resources::list({{"repo_id", sum_id}});
+        bool listed_stale = false;
+        for (const auto& r : rl_stale["resources"])
+            if (r["uri"] == "repo://" + sum_id + "/summary") listed_stale = true;
+        check(!listed_stale, "a stale repository summary is not listed as a resource");
+        std::string stale_message;
+        try {
+            resources::read({{"uri", "repo://" + sum_id + "/summary"}});
+            check(false, "reading a stale repository summary should raise");
+        } catch (const resources::resource_error& e) {
+            stale_message = e.what();
+            check(e.code == -32002, "stale repository summary -> -32002");
+        }
+        check(stale_message.find("stale") != std::string::npos &&
+                  stale_message.find("knowledge revision") != std::string::npos &&
+                  stale_message.find(rev_written) != std::string::npos,
+              "the resource error names the drift (stored revision vs current) instead of 'missing'");
+
+        // Regenerate for the new revision; the stale history stops being offered.
+        json w2 = unwrap(tools::call_tool("summary", {{"repo_id", sum_id},
+                                                      {"write", "two-core-symbol repository"}}), err);
+        check(!err && w2.value("stored", false) &&
+                  w2.value("knowledge_revision", "") != rev_written,
+              "the regenerated summary anchors to the new revision");
+        json rl2 = resources::list({{"repo_id", sum_id}});
+        bool listed_after = false;
+        for (const auto& r : rl2["resources"])
+            if (r["uri"] == "repo://" + sum_id + "/summary") listed_after = true;
+        check(listed_after, "the regenerated summary is listed again");
+        json rr2 = resources::read({{"uri", "repo://" + sum_id + "/summary"}});
+        check(rr2["contents"][0]["text"].get<std::string>() == "two-core-symbol repository",
+              "the regenerated summary is what the resource serves");
+
+        // Dropping the file returns the repository to the revision the first
+        // summary was written for. That claim becomes current again — the same
+        // cross-version revival the store guarantees at file and symbol level —
+        // while the newer claim stays as history for its own revision.
+        fs::remove(sum_root + "/extra.cpp");
+        unwrap(tools::call_tool("index", {{"repo_id", sum_id}}), err);
+        json rl3 = resources::list({{"repo_id", sum_id}});
+        bool relisted = false;
+        for (const auto& r : rl3["resources"])
+            if (r["uri"] == "repo://" + sum_id + "/summary") relisted = true;
+        check(relisted, "the claim written for a previous revision is offered again when the repository returns to that revision");
+        json rr3 = resources::read({{"uri", "repo://" + sum_id + "/summary"}});
+        check(rr3["contents"][0]["text"].get<std::string>() == "one-core-symbol repository",
+              "the revived resource serves the claim written for that revision, not the newer prose");
+
+        // A change no stored claim describes retires the current one: the
+        // resource disappears, and a direct read reports the drift instead of
+        // serving any older prose.
+        json ed0 = unwrap(tools::call_tool("edit", {{"repo_id", sum_id}, {"file_path", "core.cpp"},
+                                                    {"start_line", 1}, {"end_line", 1},
+                                                    {"new_content", "int core_symbol() { return 4; }"}}), err);
+        check(!err, "the repository content changes through the edit tool");
+        json rl4 = resources::list({{"repo_id", sum_id}});
+        bool listed4 = false;
+        for (const auto& r : rl4["resources"])
+            if (r["uri"] == "repo://" + sum_id + "/summary") listed4 = true;
+        check(!listed4, "after a change no claim describes, the repository summary is not offered");
+        json drift = unwrap(tools::call_tool("summary", {{"repo_id", sum_id}}), err);
+        check(!err && drift.value("summary", "") == "" &&
+                  drift.value("summary_status", "") == "stale_repository_knowledge" &&
+                  !drift.value("stored_content_hash", "").empty(),
+              "and reads report the drift against a stored claim instead of serving text");
+
+        // file_content must expose that its cached summary is derived knowledge of
+        // a specific version, with its provenance (SUM-04).
+        json w3 = unwrap(tools::call_tool("summary", {{"repo_id", sum_id}, {"file_path", "core.cpp"},
+                                                      {"write", "core implementation"},
+                                                      {"model_version", "test-model-3"}}), err);
+        check(!err && w3.value("stored", false), "file summary stored with provenance through the tool");
+        json fc = unwrap(tools::call_tool("file_content", {{"repo_id", sum_id}, {"file_path", "core.cpp"}}), err);
+        check(!err && fc.value("summary", "") == "core implementation", "file_content attaches the cached summary");
+        check(fc.value("summary_state", "") == "ok" &&
+                  fc.value("summary_verification_state", "") == "unverified" &&
+                  fc.value("summary_model_version", "") == "test-model-3",
+              "file_content reports the summary's state and provenance");
+
+        // A file summary reads with an explicit state, and a changed file makes it
+        // stale in a way distinguishable from 'never summarized'.
+        json fr1 = unwrap(tools::call_tool("summary", {{"repo_id", sum_id}, {"file_path", "core.cpp"}}), err);
+        check(!err && fr1.value("summary_status", "") == "ok" && fr1.contains("content_hash"),
+              "the file summary read names the content hash it served against");
+        json ed = unwrap(tools::call_tool("edit", {{"repo_id", sum_id}, {"file_path", "core.cpp"},
+                                                   {"start_line", 1}, {"end_line", 1},
+                                                   {"new_content", "int core_symbol() { return 5; }"}}), err);
+        check(!err, "the file content is changed through the edit tool");
+        json fr2 = unwrap(tools::call_tool("summary", {{"repo_id", sum_id}, {"file_path", "core.cpp"}}), err);
+        check(!err && fr2.value("summary", "") == "" && !fr2.value("valid", true),
+              "a file summary of superseded content is not served");
+        check(fr2.value("summary_status", "") == "stale_file_content" &&
+                  !fr2.value("stored_content_hash", "").empty() &&
+                  fr2.value("model_version", "") == "test-model-3" &&
+                  !fr2.value("hint", "").empty(),
+              "the file read reports a stale claim with its anchor, provenance and recovery hint");
+        json fr3 = unwrap(tools::call_tool("summary", {{"repo_id", sum_id},
+                                                       {"file_path", "core.cpp"}, {"write", "updated core"}}), err);
+        check(!err && fr3.value("stored", false), "the regenerated file summary stores");
+        json fr4 = unwrap(tools::call_tool("summary", {{"repo_id", sum_id}, {"file_path", "core.cpp"}}), err);
+        check(fr4.value("summary", "") == "updated core" &&
+                  fr4.value("summary_status", "") == "ok",
+              "the regenerated file summary reads back valid");
+
+        repository::RepoInfo summary_repo = repository::lookup_repository(sum_id);
+        knowledge_store::KnowledgeStore summary_store_db;
+        check(summary_store_db.open(summary_repo.db_path), "file-summary resource store opens");
+        cache_manager::CacheManager summary_cache(summary_store_db);
+        summary_cache.invalidate(fs::weakly_canonical(sum_root + "/core.cpp").string(), sum_id);
+        json invalidated_resources = resources::list({{"repo_id", sum_id}});
+        bool invalidated_listed = false;
+        for (const auto& r : invalidated_resources["resources"])
+            if (r["uri"] == "repo://" + sum_id + "/summary/core.cpp") invalidated_listed = true;
+        check(!invalidated_listed, "an invalidated file summary is not listed as a resource");
+        try {
+            resources::read({{"uri", "repo://" + sum_id + "/summary/core.cpp"}});
+            check(false, "reading an invalidated file summary should raise");
+        } catch (const resources::resource_error& e) {
+            check(e.code == -32002 && std::string(e.what()).find("invalidated") != std::string::npos,
+                  "an invalidated file summary resource explains why it is unavailable");
+        }
+        json settled = unwrap(tools::call_tool("index", {{"repo_id", sum_id}}), err);
+        check(!err && settled.value("status", "") == "indexed",
+              "a repository scan settles the invalidated file record");
+        json revived_resource = resources::read({{"uri", "repo://" + sum_id + "/summary/core.cpp"}});
+        check(revived_resource["contents"][0]["text"].get<std::string>() == "updated core",
+              "the matching file summary resource returns after re-indexing");
     }
 
     // ---- self-healing / index-status contract ----

@@ -3,6 +3,7 @@
 // (workspace_roots) and the JSON-RPC server.
 
 #include "server/tools.h"
+#include "server/tools_internal.h"
 #include "server/resources.h"
 #include "server/server.h"
 #include "server/workspace_roots.h"
@@ -11,7 +12,9 @@
 #include "engine/repository.h"
 #include "engine/indexer.h"
 #include "engine/summary_store.h"
+#include "utils/process_runner.h"
 
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -82,10 +85,66 @@ int main() {
 }
 )cpp");
     write_file(repo_root + "/greeter.h", "#pragma once\nvoid greet(const char* name);\n");
-    write_file(repo_root + "/greeter.cpp", "#include \"greeter.h\"\n#include <cstdio>\nvoid greet(const char* name) { printf(\"hi %s\\n\", name); }\n");
+    write_file(repo_root + "/greeter.cpp", "#include \"greeter.h\"\n#include <cstdio>\nclass Widget {};\nvoid greet(const char* name) { printf(\"hi %s\\n\", name); }\n");
 
     repository::RepoInfo repo = repository::get_or_create_repository(repo_root);
     check(!repo.repo_id.empty(), "sample repo registered");
+
+    // ---- MCP-01/MCP-02: schema and handler argument contract ----
+    {
+        bool err = false;
+        json schemas = json::parse(tools::list_tools());
+        bool contract_matches = true;
+        for (const auto& schema : schemas) {
+            const std::string tool_name = schema.at("name").get<std::string>();
+            const auto honored = tools::honored_arguments_for(tool_name);
+            const json& properties = schema.at("inputSchema").at("properties");
+            for (auto it = properties.begin(); it != properties.end(); ++it) {
+                if (it.key() == "repo_id") continue; // common routing handled before dispatch
+                bool found = false;
+                for (const auto& name : honored) if (name == it.key()) found = true;
+                if (!found) contract_matches = false;
+            }
+            for (const auto& name : honored)
+                if (!properties.contains(name)) contract_matches = false;
+        }
+        check(contract_matches, "every declared tool argument has a handler and vice versa");
+
+        json typo = unwrap(tools::call_tool("repository_search",
+                                           {{"query", ""}, {"symboltype", "function"}}), err);
+        check(err && typo.is_string() && typo.get<std::string>().find("symboltype") != std::string::npos &&
+                  typo.get<std::string>().find("symbol_type") != std::string::npos,
+              "unknown argument is rejected with a correction hint instead of ignored");
+
+        json wrong_type = unwrap(tools::call_tool("symbol_search",
+                                                  {{"name", "main"}, {"limit", "5"}}), err);
+        check(err && wrong_type.is_string() && wrong_type.get<std::string>().find("limit") != std::string::npos &&
+                  wrong_type.get<std::string>().find("integer") != std::string::npos,
+              "wrong JSON argument type is a tool error, not a JSON-RPC exception");
+
+        json bad_enum = unwrap(tools::call_tool("dependency_graph",
+                                                {{"file_path", "main.cpp"}, {"direction", "sideways"}}), err);
+        check(err && bad_enum.is_string() && bad_enum.get<std::string>().find("both") != std::string::npos,
+              "invalid direction enum is rejected with its supported values");
+
+        json bad_symbol_type = unwrap(tools::call_tool("symbol_search",
+                                                       {{"name", "main"}, {"symbol_type", "nonsense"}}), err);
+        check(err && bad_symbol_type.is_string() &&
+                  bad_symbol_type.get<std::string>().find("async_function") != std::string::npos,
+              "unsupported symbol_type is rejected explicitly");
+
+        json bad_analysis = unwrap(tools::call_tool("code_analysis", {{"analysis_type", "everything"}}), err);
+        check(err && bad_analysis.is_string() &&
+                  bad_analysis.get<std::string>().find("stats") != std::string::npos &&
+                  bad_analysis.get<std::string>().find("symbols") != std::string::npos,
+              "unsupported analysis_type is rejected with the supported modes");
+
+        json both_graph_targets = unwrap(tools::call_tool("dependency_graph",
+            {{"file_path", "main.cpp"}, {"symbol", "main"}}), err);
+        check(err && both_graph_targets.is_string() &&
+                  both_graph_targets.get<std::string>().find("exactly one target") != std::string::npos,
+              "dependency_graph refuses two targets rather than silently shadowing file_path");
+    }
 
     // ---- index ----
     {
@@ -93,6 +152,54 @@ int main() {
         json r = unwrap(tools::call_tool("index", {{"repo_id", repo.repo_id}}), err);
         check(!err, "index tool succeeds");
         check(r.value("files_indexed", 0) == 3, "index tool indexed 3 files");
+
+        json by_type = unwrap(tools::call_tool("repository_search",
+            {{"repo_id", repo.repo_id}, {"query", "Widget"}, {"symbol_type", "class"}}), err);
+        check(!err && by_type["symbols"].size() == 1 &&
+                  by_type["symbols"][0].get<std::string>().find("Widget (class)") != std::string::npos,
+              "repository_search applies symbol_type to symbol results");
+
+        json by_file_type = unwrap(tools::call_tool("repository_search",
+            {{"repo_id", repo.repo_id}, {"query", "greet"}, {"file_type", "header"}}), err);
+        bool header_only = !by_file_type["symbols"].empty();
+        for (const auto& symbol : by_file_type["symbols"])
+            if (symbol.get<std::string>().find("greeter.h") == std::string::npos) header_only = false;
+        check(!err && header_only && by_file_type.value("filters_applied", json::array()).size() == 1,
+              "repository_search applies file_type to symbols and reports the active filter");
+
+        json cross_filtered = unwrap(tools::call_tool("repository_search",
+            {{"query", "greet"}, {"scope", repo_root}, {"file_type", "header"},
+             {"symbol_type", "function"}}), err);
+        bool cross_headers_only = !cross_filtered["symbols"].empty();
+        for (const auto& symbol : cross_filtered["symbols"])
+            if (symbol.get<std::string>().find("greeter.h") == std::string::npos) cross_headers_only = false;
+        check(!err && cross_headers_only && !cross_filtered["files"].empty(),
+              "repository_search applies scope/file_type/symbol_type in cross-repository mode");
+
+        json typed = unwrap(tools::call_tool("symbol_search",
+            {{"repo_id", repo.repo_id}, {"name", "Widget"}, {"symbol_type", "class"}}), err);
+        check(!err && typed["symbols"].size() == 1 && typed.value("match_mode", "") == "exact_name",
+              "symbol_search applies symbol_type and reports exact-name confidence");
+
+        json partial = unwrap(tools::call_tool("symbol_search",
+            {{"repo_id", repo.repo_id}, {"name", "idge"}}), err);
+        check(!err && !partial["symbols"].empty() && partial.value("match_mode", "") == "substring" &&
+                  partial.contains("hint"),
+              "symbol_search performs the documented substring fallback and labels it approximate");
+
+        json stats_only = unwrap(tools::call_tool("code_analysis",
+            {{"repo_id", repo.repo_id}, {"file_path", "main.cpp"}, {"analysis_type", "stats"}}), err);
+        check(!err && stats_only.contains("code_lines") && !stats_only.contains("symbols"),
+              "code_analysis stats mode returns line metrics only");
+        json symbols_only = unwrap(tools::call_tool("code_analysis",
+            {{"repo_id", repo.repo_id}, {"file_path", "main.cpp"}, {"analysis_type", "symbols"}}), err);
+        check(!err && symbols_only.contains("symbols") && !symbols_only.contains("code_lines"),
+              "code_analysis symbols mode returns symbol counts only");
+
+        json null_optional = unwrap(tools::call_tool("symbol_search",
+            {{"name", "main"}, {"repo_id", repo.repo_id}, {"symbol_type", nullptr}}), err);
+        check(!err && !null_optional["symbols"].empty(),
+              "explicit null optional is omitted without dropping sibling arguments");
     }
 
     // ---- file_content (inspect) ----
@@ -331,6 +438,12 @@ int main() {
         json g = unwrap(tools::call_tool("summary", {{"repo_id", repo.repo_id}, {"file_path", "main.cpp"}}), err);
         check(g.value("summary", "") == "program entry point", "summary read back");
         check(g.value("valid", false), "summary marked valid");
+
+        json provenance_on_read = unwrap(tools::call_tool("summary",
+            {{"repo_id", repo.repo_id}, {"file_path", "main.cpp"}, {"model_version", "model-x"}}), err);
+        check(err && provenance_on_read.is_string() &&
+                  provenance_on_read.get<std::string>().find("only with write") != std::string::npos,
+              "summary provenance is rejected on reads instead of being ignored");
     }
 
     // ---- file_tree ----
@@ -339,6 +452,40 @@ int main() {
         json r = unwrap(tools::call_tool("file_tree", {{"path", repo_root}}), err);
         check(!err, "file_tree succeeds");
         check(r["tree"].size() == 3, "file_tree lists entries");
+    }
+
+    // ---- MCP-01: reverse transitive dependency traversal ----
+    {
+        std::string graph_root = (tmp / "reverse-graph").string();
+        fs::create_directories(graph_root);
+        write_file(graph_root + "/base.h", "#pragma once\nstruct Base {};\n");
+        write_file(graph_root + "/middle.h", "#pragma once\n#include \"base.h\"\nstruct Middle : Base {};\n");
+        write_file(graph_root + "/top.cpp", "#include \"middle.h\"\nint top() { return 0; }\n");
+        repository::RepoInfo graph_repo = repository::get_or_create_repository(graph_root);
+        bool err;
+        json indexed = unwrap(tools::call_tool("index", {{"repo_id", graph_repo.repo_id}}), err);
+        check(!err && indexed.value("status", "") == "indexed", "reverse dependency fixture indexed");
+
+        json direct = unwrap(tools::call_tool("dependency_graph",
+            {{"repo_id", graph_repo.repo_id}, {"file_path", "base.h"}, {"direction", "in"}, {"depth", 1}}), err);
+        check(!err && direct["dependents"].size() == 1 &&
+                  direct["traversal"] == "direct_edges",
+              "reverse graph depth 1 returns only direct dependents");
+
+        json transitive = unwrap(tools::call_tool("dependency_graph",
+            {{"repo_id", graph_repo.repo_id}, {"file_path", "base.h"}, {"direction", "in"}, {"depth", 3}}), err);
+        bool found_middle = false, found_top = false;
+        for (const auto& path : transitive["dependents"]) {
+            if (path.get<std::string>().find("middle.h") != std::string::npos) found_middle = true;
+            if (path.get<std::string>().find("top.cpp") != std::string::npos) found_top = true;
+        }
+        check(!err && found_middle && found_top && transitive["traversal"] == "transitive_bfs",
+              "reverse graph depth >1 traverses dependents transitively");
+
+        json symbol_depth = unwrap(tools::call_tool("dependency_graph",
+            {{"repo_id", graph_repo.repo_id}, {"symbol", "top"}, {"direction", "in"}, {"depth", 2}}), err);
+        check(!err && symbol_depth.value("depth_not_applied", false) && symbol_depth.contains("depth_hint"),
+              "symbol call-graph response states that depth >1 is not applied");
     }
 
     // ---- repository summary against the knowledge revision (SUM-02, MCP level)
@@ -747,6 +894,12 @@ void repaint() {}
         unwrap(tools::call_tool("index", {{"repo_id", repo.repo_id}, {"file_path", repo_root + "/widget.cpp"}}), err);
         check(!err, "index widget.cpp succeeds");
 
+        json symbol_hit = unwrap(tools::call_tool("symbol_search",
+            {{"repo_id", repo.repo_id}, {"name", "ui::Widget::resize"}}), err);
+        check(!err && !symbol_hit["symbols"].empty() &&
+                  symbol_hit.value("match_mode", "") == "exact_qualified",
+              "symbol_search resolves and labels an exact qualified name");
+
         json q = unwrap(tools::call_tool("dependency_graph", {{"repo_id", repo.repo_id}, {"symbol", "Widget::resize"}, {"direction", "in"}}), err);
         check(!err, "qualified callee callers query succeeds");
         bool found_draw = false;
@@ -778,6 +931,23 @@ int standalone() { return 3; }
         for (const auto& s : inv0["symbols"])
             if (s.value("name", "") == "standalone" && s.value("state", "") == "none") saw_standalone_none = true;
         check(saw_standalone_none, "inventory reports an unsummarized symbol as 'none'");
+
+        json function_inventory = unwrap(tools::call_tool("symbol_summary",
+            {{"repo_id", repo.repo_id}, {"file_path", "symsum.cpp"}, {"symbol_type", "function"}}), err);
+        bool only_functions = !function_inventory["symbols"].empty();
+        bool found_standalone = false;
+        for (const auto& symbol : function_inventory["symbols"]) {
+            if (symbol.value("symbol_type", "") != "function") only_functions = false;
+            if (symbol.value("name", "") == "standalone") found_standalone = true;
+        }
+        check(!err && only_functions && found_standalone,
+              "symbol_type filters per-file symbol_summary inventories");
+
+        json page_on_read = unwrap(tools::call_tool("symbol_summary",
+            {{"repo_id", repo.repo_id}, {"file_path", "symsum.cpp"}, {"symbol", "standalone"}, {"limit", 1}}), err);
+        check(err && page_on_read.is_string() &&
+                  page_on_read.get<std::string>().find("list/inventory modes only") != std::string::npos,
+              "symbol_summary pagination is rejected in single-symbol read mode");
 
         // (b) An ambiguous name is answered with candidates, never by picking one.
         json amb = unwrap(tools::call_tool("symbol_summary", {{"repo_id", repo.repo_id}, {"file_path", "symsum.cpp"}, {"symbol", "handle"}}), err);
@@ -885,23 +1055,116 @@ int standalone_extra() { return 4; }
         unwrap(tools::call_tool("symbol_summary", {{"repo_id", repo.repo_id}, {"file_path", "/etc/passwd"}, {"symbol", "standalone"}}), err);
         check(err, "symbol_summary refuses a path outside the repository");
     }
-
-    // ---- execute ----
+    // ---- execute (SEC-01 / SEC-02: SEC-18, SEC-08, SEC-07) ----
     {
         bool err;
         json r = unwrap(tools::call_tool("execute", {{"repo_id", repo.repo_id}, {"command", "echo hello && echo oops >&2"}}), err);
         check(!err, "execute succeeds");
+        // SEC-02: the wait status is classified, not guessed. exit_code is
+        // present only for a normal exit, next to its termination kind.
+        check(r.value("termination", "") == "exited", "normal exit classified as exited");
         check(r.value("exit_code", -1) == 0, "exit code captured");
         check(r["stdout"].get<std::string>().find("hello") != std::string::npos, "stdout captured");
         check(r["stderr"].get<std::string>().find("oops") != std::string::npos, "stderr captured");
         check(r.contains("duration_ms"), "duration reported");
+        check(r.contains("limits"), "the limits in force are echoed in the envelope");
+        check(r.value("isolation", "").find("privileges of the AI-Tools process") != std::string::npos,
+              "SEC-01: the envelope says the run is bounded, not isolated");
 
         json failing = unwrap(tools::call_tool("execute", {{"repo_id", repo.repo_id}, {"command", "exit 7"}}), err);
-        check(!err && failing.value("exit_code", 0) == 7, "nonzero exit code reported (not swallowed)");
+        check(!err && failing.value("exit_code", 0) == 7 && failing.value("termination", "") == "exited",
+              "nonzero exit code reported as the command's result (not swallowed)");
 
         // execute requires repo_id (repository boundary)
         unwrap(tools::call_tool("execute", {{"command", "echo nope"}}), err);
         check(err, "execute without repo_id rejected");
+
+        // ---- SEC-18 (T-11): termination by signal ----
+        // WEXITSTATUS on a signaled status used to fabricate an exit code; now
+        // the signal is reported and exit_code is explicitly absent.
+        json sig = unwrap(tools::call_tool("execute", {{"repo_id", repo.repo_id},
+                                                       {"command", "kill -TERM $$"}}), err);
+        check(!err, "a signal-terminated command is still a valid result");
+        check(sig.value("termination", "") == "signaled", "termination classified as signaled");
+        check(sig.value("signal_name", "") == "SIGTERM", "the terminating signal is named");
+        check(sig.value("signal", -1) == 15, "signal number reported (SIGTERM = 15)");
+        check(sig["exit_code"].is_null(),
+              "SEC-02: no exit code is invented for a signaled run");
+        // ---- SEC-08: wall-clock timeout, process group killed ----
+        setenv("AI_TOOLS_EXECUTE_TIMEOUT_MS", "300", 1);
+        auto t0 = std::chrono::steady_clock::now();
+        json to = unwrap(tools::call_tool("execute", {{"repo_id", repo.repo_id}, {"command", "sleep 5"}}), err);
+        auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        unsetenv("AI_TOOLS_EXECUTE_TIMEOUT_MS");
+        check(!err, "a timed-out command answers, it does not hang the tool");
+        check(to.value("termination", "") == "timed_out", "termination classified as timed_out");
+        check(to.value("signal_name", "") == "SIGKILL", "the watchdog kills with SIGKILL");
+        check(to.contains("hint"), "the timeout carries an operational hint");
+        check(!to.contains("exit_code") || to["exit_code"].is_null(), "no exit code for a timed-out run");
+        check(waited < 4000, "the call returned promptly at the bound (no runaway wait)");
+        // The whole process group was killed (kill(-pgid)): the sleep is gone.
+        json probe = unwrap(tools::call_tool("execute", {{"repo_id", repo.repo_id},
+                                                         {"command", "ps -eo stat,comm | awk '$1 !~ /^Z/ && $2 == \"sleep\" { count++ } END { print count+0 }'"}}), err);
+        check(!err && probe["stdout"].get<std::string>() == "0\n",
+              "SEC-08: no orphaned process survives the timeout (group reaped)");
+
+        // The caller may bound a single call, and stdin is never interactive.
+        json quick = unwrap(tools::call_tool("execute", {{"repo_id", repo.repo_id},
+                                                         {"command", "sleep 3"}, {"timeout_ms", 300}}), err);
+        check(!err && quick.value("termination", "") == "timed_out" &&
+                  quick["limits"]["timeout_ms"].get<long long>() == 300,
+              "per-call timeout_ms is clamped and enforced");
+        json noStdin = unwrap(tools::call_tool("execute", {{"repo_id", repo.repo_id},
+                                                           {"command", "cat; echo cat-returned"}}), err);
+        check(!err && noStdin["stdout"].get<std::string>() == "cat-returned\n",
+              "stdin is /dev/null: a cat-reading command gets EOF and cannot block the tool");
+
+        // The request is clamped: the agent cannot shrink a run to nothing...
+        json clamped = unwrap(tools::call_tool("execute", {{"repo_id", repo.repo_id},
+                                                           {"command", "echo ok"}, {"timeout_ms", 1}}), err);
+        check(!err && clamped["limits"]["timeout_ms"].get<long long>() == 100,
+              "timeout_ms clamped to the floor (100 ms)");
+
+        // ---- SEC-07: output cap with honest truncation ----
+        setenv("AI_TOOLS_EXECUTE_MAX_OUTPUT_BYTES", "512", 1);
+        json big = unwrap(tools::call_tool("execute", {{"repo_id", repo.repo_id},
+                                                       {"command", "seq 20000; seq 20000 >&2"}}), err);
+        unsetenv("AI_TOOLS_EXECUTE_MAX_OUTPUT_BYTES");
+        check(!err, "a huge producer does not break the tool");
+        check(big.value("stdout_truncated", false) && big.value("stderr_truncated", false),
+              "SEC-07: oversized stdout and stderr are flagged truncated");
+        check(big["stdout"].get<std::string>().size() == 512,
+              "stdout delivered up to exactly the configured cap (512 bytes)");
+        check(big.value("stdout_bytes_total", 0) > 512 && big.value("stderr_bytes_total", 0) > 512,
+              "SEC-07: the full sizes are reported even when the text is clamped");
+
+        // ---- SEC-01 kill switch: the operator can turn execution off ----
+        setenv("AI_TOOLS_ALLOW_EXECUTE", "0", 1);
+        unwrap(tools::call_tool("execute", {{"repo_id", repo.repo_id}, {"command", "echo nope"}}), err);
+        check(err, "execute disabled by AI_TOOLS_ALLOW_EXECUTE reports an explicit refusal");
+        unsetenv("AI_TOOLS_ALLOW_EXECUTE");
+        json back = unwrap(tools::call_tool("execute", {{"repo_id", repo.repo_id}, {"command", "echo back"}}), err);
+        check(!err && back["stdout"].get<std::string>().find("back") != std::string::npos,
+              "unsetting the kill switch re-enables the tool");
+
+        // ---- SEC-02: a spawn failure is reported as such (via the test seam) ----
+        // No dependency on machine state: the same deterministic-fault role
+        // set_sql_fault() serves for DB-01, here pointing the shell at a
+        // binary that cannot exist.
+        process_runner::set_shell_path_for_tests((tmp / "no-such-shell").string());
+        json dead = unwrap(tools::call_tool("execute", {{"repo_id", repo.repo_id}, {"command", "echo never"}}), err);
+        process_runner::set_shell_path_for_tests("");
+        check(!err, "a spawn failure is still an answer, not a hang or a crash");
+        check(dead.value("termination", "") == "spawn_failed", "termination classified as spawn_failed");
+        check(dead.value("errno", 0) == ENOENT, "spawn_failed carries the exec errno");
+        check(dead.contains("errno_message"), "spawn_failed carries a human-readable cause");
+        check(dead.contains("hint"), "the spawn failure carries an operational hint");
+        check(dead["exit_code"].is_null() && !dead.contains("signal"),
+              "SEC-02: no fabricated exit code or signal for a process that never started");
+        check(dead.value("stdout", std::string("x")).empty() &&
+                  dead.value("stdout_bytes_total", -1) == 0,
+              "the capture stays empty and honest when nothing ran");
     }
 
     // ---- unknown tool ----

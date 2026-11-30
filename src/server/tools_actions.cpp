@@ -8,76 +8,17 @@
 #include "utils/file_utils.h"
 #include "utils/path_utils.h"
 #include "utils/perf_metrics.h"
+#include "utils/process_runner.h"
 
-#include <chrono>
-#include <cstdio>
+#include <cctype>
+#include <cerrno>
+#include <cstdint>
+#include <cstdlib>
 #include <sstream>
 #include <string>
-#include <sys/wait.h>
-#include <unistd.h>
 #include <vector>
 
 namespace tools {
-
-namespace {
-
-// Single-quote a string for safe use in a shell command
-std::string shell_quote(const std::string& s) {
-    std::string out = "'";
-    for (char c : s) {
-        if (c == '\'') out += "'\\''";
-        else out += c;
-    }
-    out += "'";
-    return out;
-}
-
-// Create a unique, unpredictable temp file (mode 0600) via mkstemp.
-// Returns the path, or "" on failure. The caller owns and must unlink it.
-std::string make_temp_file(const std::string& prefix) {
-    std::string tmpl = "/tmp/" + prefix + "XXXXXX";
-    std::vector<char> buf(tmpl.begin(), tmpl.end());
-    buf.push_back('\0');
-    int fd = mkstemp(buf.data());
-    if (fd < 0) return "";
-    close(fd); // we only need the path; the shell will write into it
-    return std::string(buf.data());
-}
-
-int execute_shell(const std::string& command, const std::string& cwd, std::string& out, std::string& err, int& duration_ms) {
-    using clock = std::chrono::steady_clock;
-    auto start = clock::now();
-
-    // Unique per-invocation temp files: no fixed names, so concurrent calls
-    // (VS Code + CLI, or parallel tool calls) never clobber each other, and
-    // mkstemp avoids the symlink/race exposure of predictable /tmp paths.
-    std::string outfile = make_temp_file("ai-tools-out-");
-    std::string errfile = make_temp_file("ai-tools-err-");
-    if (outfile.empty() || errfile.empty()) {
-        if (!outfile.empty()) std::remove(outfile.c_str());
-        if (!errfile.empty()) std::remove(errfile.c_str());
-        duration_ms = 0;
-        return -1;
-    }
-
-    std::string full = "cd " + shell_quote(cwd) + " && ( " + command + " ) > " +
-                       shell_quote(outfile) + " 2> " + shell_quote(errfile);
-
-    int rc = std::system(full.c_str());
-    int exit_code = (rc == -1) ? -1 : WEXITSTATUS(rc);
-
-    auto end = clock::now();
-    duration_ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count());
-
-    out = file_utils::read_file(outfile);
-    err = file_utils::read_file(errfile);
-
-    std::remove(outfile.c_str());
-    std::remove(errfile.c_str());
-    return exit_code;
-}
-
-} // namespace
 
 std::string handle_summary(const ToolContext& ctx) {
     PERF_SCOPE("handler.summary");
@@ -87,6 +28,10 @@ std::string handle_summary(const ToolContext& ctx) {
     const repository::RepoInfo& repo = ctx.repo;
 
     if (repo_id.empty()) return tool_error("summary requires repo_id");
+    if (!arguments.contains("write") &&
+        (arguments.contains("model_version") || arguments.contains("prompt_version")))
+        return tool_error("summary model_version and prompt_version describe a generated summary and "
+                          "are accepted only with write.");
 
     if (arguments.contains("file_path")) {
         std::string file_path = guarded_path(repo, arguments["file_path"].get<std::string>());
@@ -309,6 +254,13 @@ std::string handle_symbol_summary(const ToolContext& ctx) {
     const std::string symbol_type =
         arguments.contains("symbol_type") ? arguments["symbol_type"].get<std::string>() : std::string();
 
+    if (!has_write && (arguments.contains("model_version") || arguments.contains("prompt_version")))
+        return tool_error("symbol_summary model_version and prompt_version describe a generated summary "
+                          "and are accepted only with write.");
+    if ((has_symbol || has_write) && (arguments.contains("limit") || arguments.contains("offset")))
+        return tool_error("symbol_summary limit and offset paginate list/inventory modes only; omit symbol "
+                          "to list symbols or summaries.");
+
     // ---- repo-wide listing: every stored symbol summary that still matches a
     // live symbol. Reads the persisted index across the whole repository, so it
     // goes through the coverage gate like the other repo-level queries (IDX-01):
@@ -333,6 +285,7 @@ std::string handle_symbol_summary(const ToolContext& ctx) {
         }
         json items = json::array();
         for (const auto& r : rows) {
+            if (!symbol_type.empty() && r.region.symbol_type != symbol_type) continue;
             items.push_back(json{
                 {"file_path", r.region.file_path},
                 {"symbol", r.region.qualified_name},
@@ -386,6 +339,7 @@ std::string handle_symbol_summary(const ToolContext& ctx) {
         }
         json items = json::array();
         for (const auto& r : rows) {
+            if (!symbol_type.empty() && r.region.symbol_type != symbol_type) continue;
             json item{{"symbol", r.region.qualified_name},
                       {"name", r.region.name},
                       {"symbol_type", r.region.symbol_type},
@@ -631,9 +585,9 @@ std::string handle_edit(const ToolContext& ctx) {
     knowledge_store::KnowledgeStore& store = ctx.store;
     const repository::RepoInfo& repo = ctx.repo;
 
-    for (const char* key : {"file_path", "start_line", "end_line", "new_content"}) {
-        if (arguments.find(key) == arguments.end()) return tool_error(std::string("Missing required argument: ") + key);
-    }
+    // file_path/start_line/end_line/new_content are required by edit's schema, so
+    // call_tool() has already refused a call missing any of them; only the
+    // repository boundary is this handler's own condition to state.
     if (repo_id.empty()) return tool_error("edit requires repo_id or path");
 
     std::string file_path = guarded_path(repo, arguments["file_path"].get<std::string>());
@@ -717,29 +671,138 @@ std::string handle_edit(const ToolContext& ctx) {
     return tool_result(data);
 }
 
+// ---- execute (SEC-01 / SEC-02) ----
+//
+// `execute` runs a shell command for build/test/verification. It is NOT a
+// sandbox: the command runs with the privileges of the process hosting
+// AI-Tools. What it now guarantees, instead of nothing (the previous
+// std::system path applied no limits at all):
+//   - the working directory is the repository root, not an arbitrary path;
+//   - a wall-clock timeout: a command that outlives it is SIGKILLed together
+//     with its whole process group, so nothing keeps running after the reply;
+//   - RLIMIT_NOFILE always applied; RLIMIT_AS / RLIMIT_CPU / RLIMIT_FSIZE
+//     opt-in through the environment (RLIMIT_AS trips up legitimate heavy
+//     builds, so it is not on by default);
+//   - stdout/stderr clamped to a byte cap, with the true sizes reported.
+// The limits come from the environment, never from the tool arguments: a
+// client must not be able to weaken the guard it is subject to. Only the
+// timeout may be lowered by the caller (it can extend it up to a hard cap).
+//
+// SEC-02: the wait status is classified instead of guessed. Termination has
+// its own field with four honest kinds — exited / signaled / timed_out /
+// spawn_failed — and exit_code is present ONLY for a normal exit, so a
+// command killed by a signal is no longer reported as the truncated residue
+// WEXITSTATUS produced from a signaled status.
+namespace {
+
+// Environment-sourced bound; unset or unparseable -> fallback.
+long long env_number(const char* name, long long fallback) {
+    const char* raw = std::getenv(name);
+    if (!raw || !*raw) return fallback;
+    errno = 0;
+    char* end = nullptr;
+    long long v = std::strtoll(raw, &end, 10);
+    if (errno != 0 || end == raw) return fallback;
+    return v;
+}
+
+// Kill switch: AI_TOOLS_ALLOW_EXECUTE=0|false|off disables the tool entirely.
+bool execute_allowed_by_environment() {
+    const char* raw = std::getenv("AI_TOOLS_ALLOW_EXECUTE");
+    if (!raw) return true;
+    std::string v(raw);
+    for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return !(v == "0" || v == "false" || v == "off" || v == "no");
+}
+
+} // namespace
+
 std::string handle_execute(const ToolContext& ctx) {
     PERF_SCOPE("handler.execute");
     const json& arguments = ctx.arguments;
     const repository::RepoInfo& repo = ctx.repo;
 
-    if (arguments.find("command") == arguments.end()) return tool_error("Missing required argument: command");
     // execute runs arbitrary shell commands: require an explicit repo_id
     // so the repository boundary is always intentional (no auto-detect).
     if (!arguments.contains("repo_id") || arguments["repo_id"].is_null() || repo.repo_id.empty())
         return tool_error("execute requires repo_id (commands run in the repository root)");
 
-    std::string command = arguments["command"].get<std::string>();
-    std::string out, err;
-    int duration_ms = 0;
-    int exit_code = execute_shell(command, repo.root_path, out, err, duration_ms);
+    // SEC-01 opt-out: an operator who does not want arbitrary commands executed
+    // at all can turn the tool off; the refusal is explicit, not a silent error.
+    if (!execute_allowed_by_environment())
+        return tool_error("execute is disabled by AI_TOOLS_ALLOW_EXECUTE: this server does not "
+                          "run shell commands. Unset that variable to re-enable the tool.");
+
+    constexpr int kTimeoutFloorMs = 100;
+    constexpr int kTimeoutCeilingMs = 600000;
+
+    process_runner::Options options;
+    options.cwd = repo.root_path;
+    options.timeout_ms = static_cast<int>(env_number("AI_TOOLS_EXECUTE_TIMEOUT_MS", options.timeout_ms));
+    options.max_output_bytes = env_number("AI_TOOLS_EXECUTE_MAX_OUTPUT_BYTES", options.max_output_bytes);
+    options.memory_mb = env_number("AI_TOOLS_EXECUTE_MAX_MEMORY_MB", 0);
+    options.cpu_seconds = static_cast<int>(env_number("AI_TOOLS_EXECUTE_MAX_CPU_SECONDS", 0));
+    options.max_file_mb = env_number("AI_TOOLS_EXECUTE_MAX_FILE_MB", 0);
+    options.max_open_files = static_cast<int>(env_number("AI_TOOLS_EXECUTE_MAX_OPEN_FILES", options.max_open_files));
+    if (options.timeout_ms < 0) options.timeout_ms = 0;
+
+    // An agent may shorten the bound for a quick command, or extend it for a
+    // long build — but only within hard bounds, and never past what the
+    // operator configured: the caller can only tighten an operator's limit.
+    if (arguments.contains("timeout_ms") && arguments["timeout_ms"].is_number_integer()) {
+        int requested = arguments["timeout_ms"].get<int>();
+        if (requested < kTimeoutFloorMs) requested = kTimeoutFloorMs;
+        if (requested > kTimeoutCeilingMs) requested = kTimeoutCeilingMs;
+        if (options.timeout_ms <= 0 || requested < options.timeout_ms)
+            options.timeout_ms = requested;
+    }
+
+    process_runner::Report report = process_runner::run_shell(arguments["command"].get<std::string>(), options);
 
     json result = {
-        {"command", command},
+        {"command", arguments["command"].get<std::string>()},
         {"working_directory", repo.root_path},
-        {"exit_code", exit_code},
-        {"duration_ms", duration_ms},
-        {"stdout", out},
-        {"stderr", err}};
+        {"termination", report.termination},
+        {"duration_ms", report.duration_ms},
+        {"stdout", report.stdout_text},
+        {"stdout_truncated", report.stdout_truncated},
+        {"stdout_bytes_total", report.stdout_bytes_total},
+        {"stderr", report.stderr_text},
+        {"stderr_truncated", report.stderr_truncated},
+        {"stderr_bytes_total", report.stderr_bytes_total},
+        {"limits", {{"timeout_ms", options.timeout_ms},
+                    {"max_output_bytes", options.max_output_bytes},
+                    {"max_memory_mb", options.memory_mb},
+                    {"max_cpu_seconds", options.cpu_seconds},
+                    {"max_file_mb", options.max_file_mb},
+                    {"max_open_files", options.max_open_files}}}};
+
+    // exit_code means one specific thing now: the 0..255 a process returned by
+    // exiting normally. It is absent for every other way a run can end.
+    if (report.termination == "exited")
+        result["exit_code"] = report.exit_code;
+    else
+        result["exit_code"] = nullptr;
+
+    if (report.termination == "signaled" || report.termination == "timed_out") {
+        result["signal"] = report.signal_no;
+        result["signal_name"] = report.signal_name;
+    }
+    if (report.termination == "spawn_failed") {
+        result["errno"] = report.errno_value;
+        if (!report.errno_message.empty()) result["errno_message"] = report.errno_message;
+    }
+    if (!report.hint.empty()) result["hint"] = report.hint;
+    else if (report.termination == "exited" && report.exit_code != 0)
+        result["hint"] = "The command exited with a nonzero code: that is the command's result, "
+                         "not a failure of this tool. Read stderr (stderr_bytes_total is the full "
+                         "size even when stderr_truncated is true).";
+
+    // SEC-01: the privilege boundary is part of the answer, so no client can
+    // mistake a bounded execution for an isolated one.
+    result["isolation"] = "none: the command runs with the privileges of the AI-Tools process "
+                          "(no filesystem or network isolation); timeout, resource limits and "
+                          "output caps are enforced";
     return tool_result(result);
 }
 

@@ -5,6 +5,7 @@
 // handler files (tools_query.cpp, tools_actions.cpp) share.
 
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -28,6 +29,42 @@ struct ToolContext {
 
 std::string tool_result(const json& payload);
 std::string tool_error(const std::string& message);
+
+// ---- argument contract (MCP-01 / MCP-02) ----
+//
+// The tool JSON Schemas published by list_tools() are the single source of
+// truth for what each tool accepts, and every tools/call is checked against
+// them before dispatch. Previously the schema was only a listing and each
+// handler re-read the arguments by hand, so a declared parameter could drift
+// from the code reading it (MCP-01: `symbol_type` was declared, never applied;
+// MCP-02: descriptions promised a flexibility the handlers did not implement).
+
+// The published schema entry for one tool, or nullptr for an unknown tool.
+// Implemented in tools.cpp, where the schemas live.
+const json* find_tool_schema(const std::string& tool_name);
+
+// Argument names actually consumed by the tool handler (not derived from its
+// schema). The tests compare this set with the published properties.
+std::vector<std::string> honored_arguments_for(const std::string& tool_name);
+
+// Every argument name this tool honours: handler-owned names plus repo_id
+// (repository routing is common to all tools).
+json accepted_arguments(const std::string& tool_name);
+
+// Check a tools/call payload against that tool's schema. Returns an empty
+// string when the arguments are usable, else a message naming the offending
+// argument, what the schema expects, and the accepted names. Never throws:
+// a bad argument must not travel to the JSON-RPC layer as a transport error.
+std::string validate_arguments(const std::string& tool_name, const json& arguments);
+
+// True when a value sent for one of this tool's declared optional properties is
+// an explicit null. Several handlers read optionals as `contains(key) ? get<T>()`,
+// which throws on null — while null already means "not provided" for handlers using
+// value(key, default). call_tool() drops those nulls once, up front, so every
+// handler sees each argument as either absent or correctly typed. Clients and MCP
+// scaffolding routinely send explicit nulls for unused optionals (`"depth": null`);
+// that is a shape of the client's request, not a bad argument.
+std::optional<json> drop_null_optionals(const std::string& tool_name, const json& arguments);
 
 std::vector<std::string> registered_repo_ids();
 

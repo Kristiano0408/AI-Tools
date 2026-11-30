@@ -214,12 +214,15 @@ indexing_state
 
 **Purpose**: Execute build, test, and verification commands.
 
-**Mechanism**:
-- Commands execute in the repository root directory
-- Working directory is validated to be within the repository boundary
-- Output captured: stdout, stderr, exit code, duration
-- Errors are never silently swallowed
-- Security: path validation, repository boundary enforcement
+**Mechanism** (`src/utils/process_runner.cpp`):
+- Commands execute in the repository root directory (`chdir` in the child)
+- Replaces `std::system` with `fork` + `execv("/bin/sh", {sh, -c, cmd})`, so bounds can be applied to the child before it starts
+- Wall-clock timeout: an expired command is killed (`SIGKILL`) together with its whole **process group**, so nothing keeps running after the reply (also `stdin` is `/dev/null`: a command can never block the tool waiting for input)
+- Resource limits via `setrlimit`: `RLIMIT_NOFILE` always applied; `RLIMIT_AS` / `RLIMIT_CPU` / `RLIMIT_FSIZE` opt-in through the environment (`RLIMIT_AS` misleads legitimate heavy builds)
+- Output captured to private unlinked `mkstemp` files, clamped to a byte cap with the full sizes reported
+- The wait status is classified, not guessed: `exited` (exit code only here), `signaled` (signal + name), `timed_out`, `spawn_failed` (exec errno delivered through a `CLOEXEC` handshake pipe)
+- Security limits come from the `AI_TOOLS_EXECUTE_*` environment, never from tool arguments, so a client cannot weaken them; `AI_TOOLS_ALLOW_EXECUTE=0` disables the tool
+- **Not a sandbox**: the command runs with the privileges of the process hosting AI-Tools — no filesystem or network isolation. Path validation and repository boundary enforcement still apply to the other tools.
 
 ### 9. Tool Router & Validation
 
@@ -271,8 +274,8 @@ Analyzes dependencies for files or symbols. `direction`: `in` (what depends on t
 ### `edit(file_path, repo_id?, start_line, end_line, new_content)`
 Safe line-oriented editing. Replaces exactly the requested range, preserves unrelated content. After edit: writes the file, invalidates symbols/dependencies/summaries, re-indexes the file, and lazily invalidates transitive dependents for headers.
 
-### `execute(command, repo_id)`
-Executes commands in the repository root (boundary enforced). Returns stdout, stderr, exit code, duration. Errors are never silently swallowed.
+### `execute(command, repo_id, timeout_ms?)`
+Executes commands in the repository root (boundary enforced). NOT a sandbox: commands run with the privileges of the process hosting AI-Tools (no filesystem or network isolation). Enforced instead: wall-clock timeout (an expired command is SIGKILLed with its process group), resource limits (`RLIMIT_NOFILE` always; memory/CPU/file-size via env), and a byte cap on stdout/stderr with `*_truncated` + `*_bytes_total`. The answer classifies how the run ended — `termination`: `exited` (with `exit_code`, only then), `signaled` (with `signal`/`signal_name`), `timed_out`, `spawn_failed` (with `errno`) — a nonzero exit is the command's result, never a tool error. Limits come from `AI_TOOLS_EXECUTE_TIMEOUT_MS`, `AI_TOOLS_EXECUTE_MAX_OUTPUT_BYTES`, `AI_TOOLS_EXECUTE_MAX_MEMORY_MB`, `AI_TOOLS_EXECUTE_MAX_CPU_SECONDS`, `AI_TOOLS_EXECUTE_MAX_FILE_MB`, `AI_TOOLS_EXECUTE_MAX_OPEN_FILES`; `timeout_ms` may only lower the configured bound or extend it up to 600000. `AI_TOOLS_ALLOW_EXECUTE=0` disables the tool.
 
 ### `index(repo_id?, path?, file_path?)`
 Full or incremental indexing. `index_repository` walks the tree and **skips files whose content hash is unchanged**; `file_path` indexes a single file. Records `indexing_state` (status, files indexed/total). **Usually optional** — see Self-Healing below; use it to warm/force an index, for repos above the auto-index size gate, or after bulk changes.

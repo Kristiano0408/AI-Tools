@@ -819,7 +819,8 @@ int run_store_tests() {
                             "extra.h"),
                   "dependent's include edges rebuilt without the deleted file");
             check(!mentions(dependency_graph::get_all_dependencies(del_store, del_repo.repo_id,
-                                                                  del_root + "/src/main.cpp"),
+                                                                  del_root + "/src/main.cpp")
+                                .paths,
                             "extra.h"),
                   "no dependency edge survives to a tombstoned file");
             check(!mentions(symbol_index::get_file_symbols(del_store, del_repo.repo_id,

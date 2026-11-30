@@ -30,30 +30,67 @@ std::vector<std::string> get_dependents(knowledge_store::KnowledgeStore& store, 
     return dependents;
 }
 
-std::vector<std::string> get_all_dependencies(knowledge_store::KnowledgeStore& store, const std::string& repo_id, const std::string& file_path) {
-    std::vector<std::string> all_deps;
+namespace {
+
+// One BFS level result: the reached paths, and whether the safety cap stopped
+// the walk before it finished (a caller must never read a capped answer as a
+// complete one).
+constexpr size_t kMaxTraversalNodes = 10000;
+
+Traversed traverse(knowledge_store::KnowledgeStore& store, const std::string& repo_id,
+                   const std::string& origin, bool outbound) {
+    Traversed walked;
     ankerl::unordered_dense::set<std::string> visited;
+    ankerl::unordered_dense::set<std::string> discovered;
     std::queue<std::string> queue;
-    
-    queue.push(file_path);
-    
+    discovered.insert(origin);
+    queue.push(origin);
+
     while (!queue.empty()) {
         std::string current = queue.front();
         queue.pop();
-        
+
         if (visited.count(current)) continue;
         visited.insert(current);
-        
-        auto deps = get_dependencies(store, repo_id, current);
-        for (const auto& dep : deps) {
-            if (!visited.count(dep)) {
-                queue.push(dep);
-                all_deps.push_back(dep);
+        if (walked.paths.size() >= kMaxTraversalNodes) { walked.truncated = true; break; }
+
+        auto next = outbound ? get_dependencies(store, repo_id, current)
+                             : get_dependents(store, repo_id, current);
+        for (const auto& node : next) {
+            if (!discovered.insert(node).second) continue;
+            if (walked.paths.size() >= kMaxTraversalNodes) {
+                walked.truncated = true;
+                break;
             }
+            queue.push(node);
+            walked.paths.push_back(node);
         }
+        if (walked.truncated) break;
     }
-    
-    return all_deps;
+    if (walked.truncated) {
+        std::cerr << "[dependency_graph] traversal capped at " << kMaxTraversalNodes
+                  << " nodes (repo " << repo_id << ", from " << origin << ")\n";
+    }
+    return walked;
+}
+
+} // namespace
+
+Traversed get_all_dependencies(knowledge_store::KnowledgeStore& store, const std::string& repo_id,
+                              const std::string& file_path) {
+    return traverse(store, repo_id, file_path, /*outbound=*/true);
+}
+
+// MCP-01/02: the mirror traversal. `depth > 1` was documented for the tool and
+// implemented only along forward include/import edges, so dependency_graph(f_path,
+// direction=in, depth=N) silently returned direct dependents while claiming the
+// same transitivity it described for `out`: 'what breaks if I change this file'
+// is exactly the question the reverse direction answers. Specular to
+// get_all_dependencies: visited set, same include/import edges (never call
+// edges), same cap, with `truncated` reported instead of assumed.
+Traversed get_all_dependents(knowledge_store::KnowledgeStore& store, const std::string& repo_id,
+                             const std::string& file_path) {
+    return traverse(store, repo_id, file_path, /*outbound=*/false);
 }
 
 ankerl::unordered_dense::map<std::string, std::vector<std::string>> build_adjacency_list(knowledge_store::KnowledgeStore& store, const std::string& repo_id) {

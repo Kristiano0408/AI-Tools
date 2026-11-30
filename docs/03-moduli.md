@@ -108,10 +108,9 @@ Il layer tool è separato in quattro file:
 
 ### `src/server/tools_actions.cpp` — handler con effetti
 `handle_summary`, `handle_symbol_summary`, `handle_index`, `handle_edit`, `handle_execute`.
-- `shell_quote(s)` → racchiude in `'...'` escapando i `'` (`'\''`).
-- `make_temp_file(pattern)` → `mkstemp` (file univoci 0600, niente race su path fissi).
-- `execute_shell(command, cwd, out, err, duration_ms)`: `cd <cwd quoted> && ( <command> ) > <tmp-out> 2> <tmp-err>` via `std::system`; durata con `steady_clock`; legge i file con `file_utils::read_file`; rimuove i temp.
-  - Ritorna exit code (`WEXITSTATUS`; `-1` se system fallisce).
+- `env_number(name, fallback)` → binding di variabili `AI_TOOLS_EXECUTE_*` (i limiti non arrivano mai dagli argomenti del tool: un client non può indebolire la guardia a cui è soggetto).
+- `execute_allowed_by_environment()` → `AI_TOOLS_ALLOW_EXECUTE=0|false|off|no` disabilita `execute` con un rifiuto esplicito (kill switch SEC-01).
+- `handle_execute` (SEC-01/SEC-02): clamp di `timeout_ms` (100..600000; può solo abbassare il bound impostato dall'operatore, o estenderlo fino al cap duro), delega a `process_runner::run_shell`, envelope con `termination` classificata (`exit_code` solo per `exited`), `signal`/`signal_name`, `errno`, `limits` ecoati, `*_truncated`/`*_bytes_total`, `hint` operativo e campo `isolation` che dichiara che l'esecuzione è limitata ma non isolata. Niente più `std::system`/`shell_quote`/`make_temp_file` in questo file (la logica è in `utils/process_runner.cpp`).
 
 ---
 
@@ -364,8 +363,8 @@ Edge file-level `out`: `target_path` con `dep_type != 'call'`.
 ### `std::vector<std::string> get_dependents(store, repo_id, file_path)`
 Edge file-level `in`: `source_path` con `dep_type != 'call'`.
 
-### `std::vector<std::string> get_all_dependencies(store, repo_id, file_path)`
-BFS transitivo con `ankerl::unordered_dense::set` visited e `std::queue`; ritorna tutti i nodi raggiungibili (escluso il root).
+### `Traversed get_all_dependencies(store, repo_id, file_path)` / `get_all_dependents(...)`
+BFS transitivo rispettivamente sugli archi file-level source→target e sul grafo inverso, con insieme discovered per evitare duplicati/cicli e cap di 10.000 nodi. `Traversed` contiene `paths` e `truncated`, così il tool non presenta una visita troncata come completa.
 
 ### `symbol_edges(store, repo_id, symbol_name, outbound)` *(anonima)*
 Query sul call graph: seleziona il lato opposto (`target_symbol` per callees, `source_symbol` per callers) con match `(col = ? OR col LIKE %?%)` — accetta sia nome bare (`helper`) sia qualificato (`indexer::helper`). Join su `files` per allegare il path del file sorgente dell'edge.
@@ -380,8 +379,8 @@ Mappa `source → [targets]` su tutti gli edge file-level del repo (`ankerl::uno
 
 ## `src/engine/symbol_index.cpp` — namespace `symbol_index`
 
-### `search_symbols(store, repo_id, name)`
-LIKE `%name%` su `symbols.name` JOIN `files` filtrando `repo_id` → `"name (type) in path:line"`.
+### `search_symbols(store, repo_id, name, symbol_type="", scope_dir="", file_type="")`
+LIKE substring su nome bare o `qualified_name`, con filtri opzionali esatti su tipo e `files.file_type` e prefisso di directory; scarta i file tombstoned. Il risultato stringa mostra il qualified name quando diverso dal nome bare.
 
 ### `get_symbols_by_type(store, repo_id, symbol_type)`
 Match esatto su tipo → `"name in path:line"`.
@@ -389,8 +388,8 @@ Match esatto su tipo → `"name in path:line"`.
 ### `get_file_symbols(store, repo_id, file_path)`
 Tutti i simboli di un file → `"type name at line N"`.
 
-### `get_symbol_details(store, repo_id, symbol_name)`
-Match **esatto** nome → testo multilinea: nome/tipo, signature, `file:start-end`, scope.
+### `query_symbol_details(store, repo_id, query, symbol_type="")` / `format_symbol_details(regions)`
+Per `symbol_search` risolve una sola tier, in ordine: `qualified_name` esatto, nome bare esatto, substring di uno dei due. Torna tutte le occorrenze della tier più forte come `SymbolRegion`; `format_symbol_details` mantiene l'output testuale e mostra la qualified name quando differisce dal nome bare. Il tool riporta `match_mode` e tratta i match substring come approssimativi.
 
 ### `list_file_symbol_regions(store, repo_id, file_path)` (SUM-01)
 Regioni live dei simboli di un file (Ordinamento `s.start_line, s.symbol_id`; file non tombstoned) → vettore di `SymbolRegion{file_id, file_path, name, qualified_name, symbol_type, scope, start_line, end_line, has_body_hash, body_hash, file_content_hash}`. È la base dell'inventario per simbolo: la scelta se un riassunto è valido vive in `summary_store`, non qui.
@@ -438,6 +437,19 @@ JOIN singolo `symbol_summaries ⨝ symbols ⨝ files` sull'identità (stessi `(s
 
 ---
 
+## `src/utils/process_runner.cpp` — namespace `process_runner` (SEC-01/SEC-02)
+
+Modulo di esecuzione shell limitata che sostituisce il vecchio `std::system` inline del layer tool.
+
+- `Options { cwd, timeout_ms (default 120000), max_output_bytes (default 262144), memory_mb / cpu_seconds / max_file_mb (0 = non applicati), max_open_files (default 4096) }`.
+- `Report { termination, exit_code, signal_no/signal_name, errno_value/errno_message, hint, stdout_text/stdout_bytes_total/stdout_truncated, stderr_..., duration_ms }`.
+- `run_shell(command, options)`: `mkstemp`+`unlink` (cattura tramite fd, invisibile e non prevedibile); pipe `FD_CLOEXEC` di handshake — il figlio la chiude implicitamente con `exec` riuscito (il parent legge EOF = comando avviato), una `exec`/`chdir` falliti ci scrivono l'errno (il parent legge un int = `spawn_failed`); `fork` → nel figlio `setpgid(0,0)`, `chdir(cwd)`, `setrlimit` (min con l'hard limit esistente: il processo può solo stringere), `dup2` (stdin `/dev/null`, 1/2 sui fd di cattura), `execv(shell, {shell,-c,command})`; nel parent `waitpid(WNOHANG)` con polling ~10 ms fino al deadline, scaduto il quale `kill(-child, SIGKILL)` (process group intero, nessun orfano) + `waitpid`. `read_capture`: restituisce al più i primi `max_output_bytes` byte, riporta sempre la dimensione reale (`*_bytes_total`) e il flag `*_truncated`. `EINTR` riprovato ovunque.
+- Classificazione SEC-02: `WIFSIGNALED` → `signaled` (+ `signal_name_of`, `WCOREDUMP` dove disponibile); `WIFEXITED` → `exited` (`WEXITSTATUS` letto **solo** qui); nessuna osservazione (`waitpid` in errore) → report onesto `spawn_failed`, mai uno status inventato.
+- `set_shell_path_for_tests(path)`: hook deterministica (analogo di `set_sql_fault` di DB-01) per riprodurre un fallimento di `exec` senza dipendere dallo stato macchina.
+- Piattaforma: POSIX solo (Linux/macOS). Nessuna nuova dipendenza esterna.
+
+---
+
 ## `src/utils/path_utils.cpp` — namespace `path_utils`
 
 ### `bool is_within_repository(repo_root, path)`
@@ -478,4 +490,4 @@ Ricorsione manuale: file raccolti; directory saltate se hidden (`.git`, `.venv`,
 - `test_main.cpp::main()` — esegue `run_parser_tests()`, `run_store_tests()`, `run_tools_tests()`; exit code = numero di asserzioni fallite.
 - `test_parsers.cpp` — fixture temporanei; verifica extraction simboli (namespace/class/struct/enum/function, declaration vs definition, scope), include, call edges C++/Python, CUDA kernel/device, degradazione (file mancante, AST rotta, linguaggio sconosciuto), end-to-end indexer→store→query→modifica→stale→re-index.
 - `test_store.cpp` — hasher (blocco finale parziale, file grande, mancante), KnowledgeStore (params, binding integrali, query errata), repository (identità stabile, isolamento, registry), cache/indexer (transitive invalidation, stale via hash, call edges persistiti, skip `build/`, re-index incrementale "solo il file cambiato").
-- `test_tools.cpp` — ogni tool via `tools::call_tool` con unwrap del payload MCP; boundary rejection; range invalidi; execute con exit code; ricerca cross-repo; symbol callers/callees; server JSON-RPC (initialize, tools/list, tools/call, -32601, notifiche, -32600).
+- `test_tools.cpp` — ogni tool via `tools::call_tool` con unwrap del payload MCP; boundary rejection; range invalidi; execute con exit code; ricerca cross-repo; symbol callers/callees; server JSON-RPC (initialize, tools/list, tools/call, -32601, notifiche, -32600); SEC-01/SEC-02 (T-11): `termination` classificata (`exited`/`signaled`+SIGTERM/`timed_out`+SIGKILL senza orfani/`spawn_failed`+ENOENT via `set_shell_path_for_tests`), `exit_code` solo per `exited`, clamp `timeout_ms`, stdin `/dev/null`, cap output con `*_truncated`/`*_bytes_total`, kill switch `AI_TOOLS_ALLOW_EXECUTE`.

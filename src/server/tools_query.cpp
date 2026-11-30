@@ -20,6 +20,70 @@
 
 namespace tools {
 
+namespace {
+
+// One repository_search/symbol_search filter: the argument as the client sent
+// it, and the value actually usable by a query.
+struct Filter {
+    std::string name;
+    std::string value;   // empty = not sent
+    std::string applied; // empty = sent but is not usable for this tool/branch
+    std::string reason;  // why it is not usable, when it is not
+
+    Filter(std::string n, std::string v, std::string a = "", std::string r = "")
+        : name(std::move(n)), value(std::move(v)), applied(std::move(a)), reason(std::move(r)) {}
+};
+
+// MCP-01: report exactly which declared filters shaped the answer. Without this,
+// a client that sends a filter cannot tell 'the filter matched nothing' from
+// 'the filter was ignored' — the two look identical in the result, which is the
+// failure mode this issue is about.
+void report_filters(json& out, const std::vector<Filter>& filters) {
+    json applied = json::array();
+    json ignored = json::array();
+    for (const auto& f : filters) {
+        if (f.value.empty()) continue;
+        if (!f.applied.empty()) {
+            applied.push_back(f.name);
+            continue;
+        }
+        ignored.push_back({{"filter", f.name},
+                           {"value", f.value},
+                           {"reason", f.reason.empty() ? "this tool does not apply that filter to its results" : f.reason}});
+    }
+    if (!applied.empty()) out["filters_applied"] = applied;
+    if (!ignored.empty()) out["filters_ignored"] = ignored;
+}
+
+} // namespace
+
+// Declared directory-scope filter -> a path prefix usable against the stored
+// paths. A relative scope resolves against the repository root. A scope naming a
+// directory that does not exist is NOT an error (it simply matches nothing) but
+// is reported, so a typo is visible instead of looking like an empty repository.
+// Only a scope outside the repository boundary is an error, mirroring how
+// guarded_path treats file_path.
+std::string resolve_scope_filter(const repository::RepoInfo& repo, const std::string& scope,
+                                 std::string& error, bool& missing) {
+    missing = false;
+    if (scope.empty()) return "";
+    std::filesystem::path candidate(scope);
+    std::error_code ec;
+    if (!candidate.is_absolute() && !repo.root_path.empty())
+        candidate = std::filesystem::path(repo.root_path) / candidate;
+    std::filesystem::path abs = std::filesystem::weakly_canonical(candidate, ec);
+    if (ec) { error = "scope could not be resolved: " + scope; return ""; }
+    if (!repo.root_path.empty() && !path_utils::is_within_repository(repo.root_path, abs.string())) {
+        error = "scope escapes the repository boundary: " + abs.string() +
+                " (repository root: " + repo.root_path + ")";
+        return "";
+    }
+    if (!std::filesystem::is_directory(abs)) missing = true;
+    std::string prefix = abs.string();
+    if (!prefix.empty() && prefix.back() != '/') prefix += '/';
+    return prefix;
+}
+
 std::string handle_repository_search(const ToolContext& ctx) {
     PERF_SCOPE("handler.repository_search");
     const json& arguments = ctx.arguments;
@@ -27,16 +91,56 @@ std::string handle_repository_search(const ToolContext& ctx) {
     knowledge_store::KnowledgeStore& store = ctx.store;
     const repository::RepoInfo& repo = ctx.repo;
 
-    if (arguments.find("query") == arguments.end()) return tool_error("Missing required argument: query");
-    std::string query = arguments["query"].get<std::string>();
+    std::string query = arguments.value("query", "");
 
+    // MCP-01: the filters are read once, here, and applied to BOTH result sets
+    // (files and symbols) in BOTH branches (single repository and cross-repository).
+    // The old code read scope/file_type only for the file query of the
+    // single-repository branch, and applied nothing at all to the cross-repository
+    // branch — so the same call answered differently depending on whether the
+    // client happened to pass repo_id, while the description promised the filters.
+    Filter f_scope{"scope", arguments.value("scope", ""), ""};
+    Filter f_file_type{"file_type", arguments.value("file_type", ""), ""};
+    Filter f_symbol_type{"symbol_type", arguments.value("symbol_type", ""), ""};
+    f_file_type.applied = f_file_type.value;
+    f_symbol_type.applied = f_symbol_type.value;
+
+    // A declared scope becomes a path prefix usable against the stored absolute
+    // paths. Against one resolved repository it is checked against that
+    // repository's boundary (like file_path is); unscoped it is matched per
+    // candidate repository below.
     json results = json::object();
 
     if (!repo_id.empty()) {
         results["repo_id"] = repo_id;
         if (!ensure_repo_indexed(store, repo_id, repo, results)) return tool_result(results);
-    }
-    if (repo_id.empty()) {
+
+        std::string scope_error;
+        bool scope_missing = false;
+        std::string scope_prefix = resolve_scope_filter(repo, f_scope.value, scope_error, scope_missing);
+        if (!scope_error.empty()) return tool_error(scope_error);
+        f_scope.applied = scope_prefix;
+        // A scope naming no directory here is not an error: it matches nothing,
+        // and saying so is better than an empty result that looks like no hits.
+        if (!scope_prefix.empty() && scope_missing)
+            f_scope.reason = "no directory matching " + f_scope.value + " in this repository: the filter matches nothing";
+
+        std::string sql = "SELECT path, language, line_count FROM files WHERE repo_id = ? AND is_deleted = 0 AND path LIKE ?";
+        std::vector<std::string> params = {repo_id, "%" + query + "%"};
+        if (!f_scope.applied.empty()) { sql += " AND path LIKE ?"; params.push_back(f_scope.applied + "%"); }
+        if (!f_file_type.applied.empty()) { sql += " AND file_type = ?"; params.push_back(f_file_type.applied); }
+        sql += " LIMIT 500";
+
+        auto files = store.query(sql, params);
+        for (const auto& f : files) {
+            results["files"].push_back({{"path", f[0]}, {"language", f[1]}, {"line_count", std::stoi(f[2])}});
+        }
+
+        // Symbol matches within this repository, narrowed by the same filters.
+        auto syms = symbol_index::search_symbols(store, repo_id, query, f_symbol_type.applied,
+                                                 f_scope.applied, f_file_type.applied);
+        results["symbols"] = json(syms);
+    } else {
         // No single repository resolved: search the registry, scoped to the
         // client-declared workspace roots when the client announced them.
         // Every result carries its repo_id so cross-repository hits stay
@@ -49,39 +153,40 @@ std::string handle_repository_search(const ToolContext& ctx) {
             knowledge_store::KnowledgeStore repo_store;
             if (!repository::open_repo_store(info.root_path, repo_store)) continue;
 
-            auto files = repo_store.query(
-                "SELECT path, language, line_count FROM files WHERE path LIKE ? AND is_deleted = 0 LIMIT 200",
-                "%" + query + "%");
+            // The same predicates as the single-repository branch, with the scope
+            // resolved against THIS repository's root (a relative scope means
+            // "inside each repository searched", not one shared absolute prefix).
+            std::string scope_error;
+            bool scope_missing = false;
+            std::string scope_prefix = resolve_scope_filter(info, f_scope.value, scope_error, scope_missing);
+            if (scope_prefix.empty() && !scope_error.empty()) { scope_error.clear(); continue; }
+            if (scope_prefix.empty() && !f_scope.value.empty()) continue; // no such directory in this repository
+            if (!scope_prefix.empty()) f_scope.applied = scope_prefix;
+
+            std::string sql = "SELECT path, language, line_count FROM files WHERE path LIKE ? AND is_deleted = 0";
+            std::vector<std::string> params{"%" + query + "%"};
+            if (!scope_prefix.empty()) { sql += " AND path LIKE ?"; params.push_back(scope_prefix + "%"); }
+            if (!f_file_type.applied.empty()) { sql += " AND file_type = ?"; params.push_back(f_file_type.applied); }
+            sql += " LIMIT 200";
+
+            auto files = repo_store.query(sql, params);
             for (const auto& f : files) {
                 results["files"].push_back({{"path", f[0]}, {"language", f[1]},
                                             {"line_count", std::stoi(f[2])}, {"repo_id", rid}});
             }
 
-            auto syms = symbol_index::search_symbols(repo_store, rid, query);
+            auto syms = symbol_index::search_symbols(repo_store, rid, query, f_symbol_type.applied,
+                                                     scope_prefix, f_file_type.applied);
             for (const auto& s : syms) results["symbols"].push_back(s);
         }
-    } else {
-        std::string scope = arguments.contains("scope") ? arguments["scope"].get<std::string>() : "";
-        std::string file_type = arguments.contains("file_type") ? arguments["file_type"].get<std::string>() : "";
-
-        std::string sql = "SELECT path, language, line_count FROM files WHERE repo_id = ? AND is_deleted = 0 AND path LIKE ?";
-        std::vector<std::string> params = {repo_id, "%" + query + "%"};
-        if (!scope.empty()) { sql += " AND path LIKE ?"; params.push_back(scope + "%"); }
-        if (!file_type.empty()) { sql += " AND file_type = ?"; params.push_back(file_type); }
-        sql += " LIMIT 500";
-
-        auto files = store.query(sql, params);
-        for (const auto& f : files) {
-            results["files"].push_back({{"path", f[0]}, {"language", f[1]}, {"line_count", std::stoi(f[2])}});
-        }
-
-        // Symbol matches within this repository
-        auto syms = symbol_index::search_symbols(store, repo_id, query);
-        results["symbols"] = json(syms);
     }
 
     paginate_array(results["files"], arguments, results, "files", 50);
     paginate_array(results["symbols"], arguments, results, "symbols", 50);
+    report_filters(results, {f_scope, f_file_type, f_symbol_type});
+    results["search_contract"] = "substring match on indexed paths and symbol names; "
+                                 "scope and file_type filter both files and symbols, symbol_type filters "
+                                 "symbols only. This searches indexed metadata, not file contents.";
     if (!workspace_ambiguity_hints().empty() && !results.contains("workspace_repo_candidates"))
         results["workspace_repo_candidates"] = workspace_ambiguity_hints();
     return tool_result(results);
@@ -94,8 +199,8 @@ std::string handle_symbol_search(const ToolContext& ctx) {
     knowledge_store::KnowledgeStore& store = ctx.store;
     const repository::RepoInfo& repo = ctx.repo;
 
-    if (arguments.find("name") == arguments.end()) return tool_error("Missing required argument: name");
-    std::string name = arguments["name"].get<std::string>();
+    std::string name = arguments.value("name", "");
+    const std::string symbol_type = arguments.value("symbol_type", "");
 
     json result = json::object();
     if (!repo_id.empty()) {
@@ -107,17 +212,55 @@ std::string handle_symbol_search(const ToolContext& ctx) {
         // client-declared workspace roots when the client announced them.
         auto target_ids = search_target_repos(result);
         result["repositories_searched"] = static_cast<int>(target_ids.size());
+        bool have_match = false;
+        symbol_index::SymbolMatchTier weakest_tier = symbol_index::SymbolMatchTier::exact_qualified;
         for (const auto& rid : target_ids) {
             repository::RepoInfo info = repository::lookup_repository(rid);
             if (info.repo_id.empty()) continue;
             knowledge_store::KnowledgeStore repo_store;
             if (!repository::open_repo_store(info.root_path, repo_store)) continue;
-            auto details = symbol_index::get_symbol_details(repo_store, rid, name);
-            for (const auto& d : details) result["symbols"].push_back(d);
+            auto regions = symbol_index::query_symbol_details(repo_store, rid, name, symbol_type);
+            if (regions.empty()) continue;
+            // Report the weakest tier across repositories as the confidence the
+            // caller has to work with; each text hit also carries its own tier.
+            auto tier = symbol_index::symbol_region_match_tier(name, regions.front());
+            if (!have_match || tier > weakest_tier) weakest_tier = tier;
+            have_match = true;
+            for (const auto& d : symbol_index::format_symbol_details(regions)) {
+                result["symbols"].push_back(d + "\n  Matched: " +
+                                            symbol_index::symbol_match_tier_name(tier));
+            }
         }
+        result["match_mode"] = have_match ? symbol_index::symbol_match_tier_name(weakest_tier) : "none";
+        if (!symbol_type.empty()) {
+            result["symbol_type"] = symbol_type;
+            result["filters_applied"] = json::array({"symbol_type"});
+        }
+        if (weakest_tier == symbol_index::SymbolMatchTier::substring)
+            result["hint"] = "At least one result matched only part of its name; inspect its qualified "
+                             "name and file before treating it as the intended symbol.";
     } else {
-        auto details = symbol_index::get_symbol_details(store, repo_id, name);
-        result["symbols"] = json(details);
+        auto regions = symbol_index::query_symbol_details(store, repo_id, name, symbol_type);
+        // MCP-02: the description says "by name or pattern". Which of the two this
+        // call resolved through is now part of the answer, so an approximate hit
+        // is never mistaken for a certain one (PAR-03's confidence rule).
+        if (!regions.empty()) {
+            auto tier = symbol_index::symbol_region_match_tier(name, regions.front());
+            result["match_mode"] = symbol_index::symbol_match_tier_name(tier);
+            if (tier == symbol_index::SymbolMatchTier::substring) {
+                result["hint"] = "These matched only part of a symbol name (substring of name or "
+                                 "qualified_name). They are leads, not identifications: re-run with "
+                                 "the exact qualified name shown in the result, or with symbol_type to "
+                                 "narrow them, before acting on one.";
+            }
+        } else {
+            result["match_mode"] = "none";
+        }
+        if (!symbol_type.empty()) {
+            result["symbol_type"] = symbol_type;
+            result["filters_applied"] = json::array({"symbol_type"});
+        }
+        result["symbols"] = json(symbol_index::format_symbol_details(regions));
         auto callers = dependency_graph::get_callers(store, repo_id, name);
         result["callers"] = json(callers);
     }
@@ -136,7 +279,6 @@ std::string handle_file_content(const ToolContext& ctx) {
     knowledge_store::KnowledgeStore& store = ctx.store;
     const repository::RepoInfo& repo = ctx.repo;
 
-    if (arguments.find("file_path") == arguments.end()) return tool_error("Missing required argument: file_path");
     std::string file_path = arguments["file_path"].get<std::string>();
 
     std::string abs_path = file_path;
@@ -275,9 +417,13 @@ std::string handle_dependency_graph(const ToolContext& ctx) {
     int depth = arguments.contains("depth") ? arguments["depth"].get<int>() : 1;
     if (depth < 1) return tool_error("depth must be >= 1");
 
+    if (arguments.contains("file_path") && arguments.contains("symbol"))
+        return tool_error("dependency_graph accepts exactly one target: choose file_path for the "
+                          "include/import graph or symbol for the call graph.");
+
     // Symbol-level call graph query
     if (arguments.contains("symbol")) {
-        if (repo_id.empty()) return tool_error("symbol dependency query requires repo_id");
+        if (repo_id.empty()) return tool_error("symbol dependency query requires repo_id (the call graph is per repository)");
         std::string symbol = arguments["symbol"].get<std::string>();
 
         json result = {{"symbol", symbol}};
@@ -293,13 +439,36 @@ std::string handle_dependency_graph(const ToolContext& ctx) {
             paginate_array(result["callees"], arguments, result, "callees", 100);
         if (result.contains("callers"))
             paginate_array(result["callers"], arguments, result, "callers", 100);
+
+        // MCP-01/MCP-02: depth>1 is a file-graph property (transitive
+        // include/import). The name-based call graph (PAR-02) resolves direct
+        // edges only, so a caller asking for depth>1 here gets direct edges and
+        // is TOLD so, instead of seeing an unlabelled result it may believe is
+        // transitive — the same honesty the file branch now shows.
+        if (arguments.contains("depth")) {
+            const int symbol_depth = arguments["depth"].get<int>();
+            if (symbol_depth > 1) {
+                result["depth"] = symbol_depth;
+                result["depth_applied"] = 1;
+                result["depth_not_applied"] = true;
+                result["depth_hint"] = "depth>1 traverses include/import edges between files; the "
+                                       "call graph resolves direct call edges between symbols only "
+                                       "(name-based resolution). Call dependency_graph with file_path "
+                                       "for transitive file reachability.";
+            }
+        }
         return tool_result(result);
     }
 
-    if (arguments.find("file_path") == arguments.end()) return tool_error("Missing required argument: file_path or symbol");
-    std::string file_path = arguments["file_path"].get<std::string>();
+    // dependency_graph answers two different questions and needs exactly one of
+    // two inputs; the schema cannot express that union, so the rule lives here:
+    // file_path for the file graph, symbol for the call graph.
+    if (!arguments.contains("file_path") && !arguments.contains("symbol"))
+        return tool_error("dependency_graph requires file_path (include/import graph between files) "
+                          "or symbol (call graph between symbols). Accepted arguments: file_path, "
+                          "symbol, repo_id, path, direction, depth, limit, offset.");
 
-    // Normalize to the canonical absolute path used in the stored graph
+    std::string file_path = arguments["file_path"].get<std::string>();
     if (!repo_id.empty()) {
         std::string abs = guarded_path(repo, file_path);
         if (abs.empty()) return tool_error("Path escapes repository boundary: " + file_path);
@@ -314,15 +483,36 @@ std::string handle_dependency_graph(const ToolContext& ctx) {
         result["repo_id"] = repo_id;
         if (!ensure_repo_indexed(store, repo_id, repo, result)) return tool_result(result);
     }
+    // MCP-01: depth>1 now really widens BOTH directions. Only `out` was
+    // transitive before, so 'dependents at depth 3' silently answered at depth 1
+    // while the schema offered one depth argument for both.
+    const bool transitive = depth > 1;
+    result["traversal"] = transitive ? "transitive_bfs" : "direct_edges";
     if (direction == "out" || direction == "both") {
-        auto deps = (depth > 1)
-            ? dependency_graph::get_all_dependencies(store, repo_id, file_path)
-            : dependency_graph::get_dependencies(store, repo_id, file_path);
-        result["dependencies"] = json(deps);
+        if (transitive) {
+            auto walked = dependency_graph::get_all_dependencies(store, repo_id, file_path);
+            result["dependencies"] = json(walked.paths);
+            if (walked.truncated) {
+                result["dependencies_truncated_by_cap"] = true;
+                result["traversal_hint"] = "The forward traversal stopped at the safety cap: more "
+                                           "dependencies exist than were reported.";
+            }
+        } else {
+            result["dependencies"] = json(dependency_graph::get_dependencies(store, repo_id, file_path));
+        }
     }
     if (direction == "in" || direction == "both") {
-        auto dependents = dependency_graph::get_dependents(store, repo_id, file_path);
-        result["dependents"] = json(dependents);
+        if (transitive) {
+            auto walked = dependency_graph::get_all_dependents(store, repo_id, file_path);
+            result["dependents"] = json(walked.paths);
+            if (walked.truncated) {
+                result["dependents_truncated_by_cap"] = true;
+                result["traversal_hint"] = "The reverse traversal stopped at the safety cap: more "
+                                           "dependents exist than were reported.";
+            }
+        } else {
+            result["dependents"] = json(dependency_graph::get_dependents(store, repo_id, file_path));
+        }
     }
     if (result.contains("dependencies"))
         paginate_array(result["dependencies"], arguments, result, "dependencies", 100);
@@ -389,12 +579,16 @@ std::string handle_code_analysis(const ToolContext& ctx) {
     }
     if (!path_utils::file_exists(file_path)) return tool_error("File not found: " + file_path);
 
+    const std::string analysis_type = arguments.value("analysis_type", "");
+    const bool want_stats = analysis_type.empty() || analysis_type == "stats";
+    const bool want_symbols = analysis_type.empty() || analysis_type == "symbols";
+
     // Symbol statistics read the index: self-heal a stale/missing entry so
     // counts are never silently empty for an out-of-date file. The self-heal
     // propagates like every other re-indexing path (DEP-03).
     indexer::UpdateReport refreshed;
     std::string reindex_failure; // DB-01: storage failure of the self-heal (DB-01)
-    if (!repo_id.empty() && indexer::needs_indexing(store, file_path, repo_id)) {
+    if (want_symbols && !repo_id.empty() && indexer::needs_indexing(store, file_path, repo_id)) {
         refreshed = indexer::index_file(store, file_path, repo_id);
         // Same shape as file_content: the symbol counts below read the index,
         // and a failed self-heal means those counts are not trustworthy.
@@ -403,40 +597,70 @@ std::string handle_code_analysis(const ToolContext& ctx) {
         }
     }
 
-    auto lines = file_utils::read_lines(file_path, 1, -1);
-    int code_lines = 0, comment_lines = 0, blank_lines = 0;
-    for (const auto& line : lines) {
-        size_t first = line.find_first_not_of(" \t");
-        if (first == std::string::npos) { blank_lines++; continue; }
-        std::string t = line.substr(first);
-        if (t.rfind("//", 0) == 0 || t.rfind("#", 0) == 0 || t.rfind("/*", 0) == 0 || t.rfind("*", 0) == 0)
-            comment_lines++;
-        else
-            code_lines++;
+    json result = {{"file", file_path}, {"analysis", json::array()}};
+
+    // MCP-01: analysis_type is an argument the schema declares and the description
+    // names. It was read by nobody: the tool always returned both analyses, so a
+    // client asking for one paid for (and got) both. The enum is honoured now.
+    result["analysis"] = analysis_type.empty() ? json::array({"stats", "symbols"})
+                                               : json::array({analysis_type});
+
+    if (want_stats) {
+        auto lines = file_utils::read_lines(file_path, 1, -1);
+        int code_lines = 0, comment_lines = 0, blank_lines = 0;
+        for (const auto& line : lines) {
+            size_t first = line.find_first_not_of(" \t");
+            if (first == std::string::npos) { blank_lines++; continue; }
+            std::string t = line.substr(first);
+            if (t.rfind("//", 0) == 0 || t.rfind("#", 0) == 0 || t.rfind("/*", 0) == 0 || t.rfind("*", 0) == 0)
+                comment_lines++;
+            else
+                code_lines++;
+        }
+        result["total_lines"] = static_cast<int>(lines.size());
+        result["code_lines"] = code_lines;
+        result["comment_lines"] = comment_lines;
+        result["blank_lines"] = blank_lines;
     }
 
-    json result = {
-        {"file", file_path},
-        {"total_lines", static_cast<int>(lines.size())},
-        {"code_lines", code_lines},
-        {"comment_lines", comment_lines},
-        {"blank_lines", blank_lines}};
-
-    // Symbol statistics from the index
-    auto counts = store.query(
-        "SELECT symbol_type, COUNT(*) FROM symbols WHERE file_id IN (SELECT file_id FROM files WHERE path = ?) GROUP BY symbol_type",
-        file_path);
-    for (const auto& c : counts) result["symbols"][c[0]] = std::stoi(c[1]);
+    // Symbol statistics from the index. MCP-01/IDX-02: the old query joined on
+    // path alone with neither repo_id nor is_deleted = 0, so a tombstoned record
+    // — or the same relative path in a different repository — contributed symbol
+    // counts to this file's analysis.
+    if (want_symbols) {
+        std::vector<std::vector<std::string>> rows;
+        if (!repo_id.empty()) {
+            rows = store.query(
+                "SELECT symbol_type, COUNT(*) FROM symbols WHERE file_id IN "
+                "(SELECT file_id FROM files WHERE repo_id = ? AND path = ? AND is_deleted = 0) GROUP BY symbol_type",
+                repo_id, file_path);
+        } else {
+            rows = store.query(
+                "SELECT symbol_type, COUNT(*) FROM symbols WHERE file_id IN "
+                "(SELECT file_id FROM files WHERE path = ? AND is_deleted = 0) GROUP BY symbol_type",
+                file_path);
+        }
+        if (store.last_query_failed())
+            result["symbols_error"] = store.get_error();
+        for (const auto& c : rows) result["symbols"][c[0]] = std::stoi(c[1]);
+    }
 
     // DB-01: line statistics were computed from the file on disk and are
     // correct; symbol statistics come from the index and are untrustworthy if
     // the self-heal failed. Report that instead of returning empty/old counts
     // as if they were the truth about the file.
+    // DB-01: line statistics are computed from the file on disk and are exact;
+    // symbol statistics come from the index and are untrustworthy when the
+    // self-heal failed. Say which is which instead of returning old or empty
+    // counts as if they were the truth about the file.
     if (!reindex_failure.empty()) {
         result["reindex_error"] = reindex_failure;
-        result["symbols_note"] = "Symbol counts may be missing or stale: re-indexing this file "
-                                 "failed (" + reindex_failure + "). Line counts are exact; symbol "
-                                 "counts are not. Call the index tool with file_path and retry.";
+        if (want_symbols) {
+            result["symbols_note"] = "Symbol counts may be missing or stale: re-indexing this file failed (" +
+                                     reindex_failure + "). Call the index tool with file_path and retry.";
+        }
+        if (want_stats)
+            result["stats_note"] = "Line counts are exact: read from the file on disk, not from the index.";
     }
 
     attach_dependents_report(result, refreshed);

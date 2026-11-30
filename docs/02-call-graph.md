@@ -284,16 +284,22 @@ tools::call_tool("edit", args)
 ```
 tools::call_tool("execute", args)
 ├── tools::resolve_repo(...)                                        → §3
-├── tools::execute_shell(command, repo.root_path, out, err, ms)
-│   ├── tools::shell_quote(cwd)                                     [foglia]
-│   ├── std::system("cd <cwd> && ( cmd ) > stdout.log 2> stderr.log")  [foglia]
-│   ├── WEXITSTATUS(rc)                                             [foglia]
-│   ├── file_utils::read_file(stdout.log)                           [foglia]
-│   └── file_utils::read_file(stderr.log)                           [foglia]
-└── tool_result({command, working_directory, exit_code, duration_ms, stdout, stderr})
+├── tools::handle_execute(...)                            [tools_actions.cpp]
+│   ├── execute_allowed_by_environment()      AI_TOOLS_ALLOW_EXECUTE=0 -> tool_error
+│   ├── env_number("AI_TOOLS_EXECUTE_*") -> process_runner::Options + clamp timeout_ms
+│   ├── process_runner::run_shell(command, options)     [utils/process_runner.cpp]
+│   │   ├── mkstemp + unlink (stdout/stderr capture, fd-only)  [foglia]
+│   │   ├── pipe + FD_CLOEXEC handshake (exec errno -> parent) [foglia]
+│   │   ├── fork
+│   │   │   ├── child: setpgid(0,0) / chdir(cwd) / setrlimit(AS? CPU? FSIZE? NOFILE) / dup2(stdin=/dev/null,1,2) / execv(/bin/sh -c cmd)  [foglia]
+│   │   │   └── parent: read handshake (errno = spawn_failed | EOF = started)
+│   │   │       ├── waitpid(WNOHANG) polling fino al deadline
+│   │   │       └── timeout: kill(-pgid, SIGKILL) + waitpid   [foglia]
+│   │   └── read_capture: cap + bytes_total + truncated flag  [foglia]
+│   └── tool_result({command, working_directory, termination, exit_code?, signal?, signal_name?, errno?, hint, limits, stdout/stderr + *_truncated + *_bytes_total, duration_ms, isolation})
 ```
 
-Nota: `execute` **non** accetta `path` arbitrario — la working directory è sempre la root del repository (confine).
+Nota: `execute` **non** accetta `path` arbitrario — la working directory è sempre la root del repository (confine). SEC-02: `WIFEXITED`/`WIFSIGNALED` classificano il wait status; `WEXITSTATUS` è letto solo su terminazione normale. SEC-01: timeout, `setrlimit` e cap di output sono applicati nel figlio prima di `exec`; nessun isolamento filesystem/rete (la risposta lo dichiara in `isolation`).
 
 ---
 
@@ -308,17 +314,17 @@ tools::call_tool("repository_search", args)
 │       ├── repository::open_repo_store(root, repo_store)
 │       │   └── KnowledgeStore::open(get_db_path(root))
 │       ├── repo_store.query(files WHERE path LIKE ?)
-│       └── symbol_index::search_symbols(repo_store, repo_id, query)
-│           └── KnowledgeStore::query(symbols JOIN files WHERE name LIKE ?)
+│       └── symbol_index::search_symbols(repo_store, repo_id, query, symbol_type, scope, file_type)
+│           └── KnowledgeStore::query(symbols JOIN files WHERE name/qualified_name LIKE ?)
 └── (con repo_id)
     ├── store.query(files WHERE repo_id AND path LIKE ? [AND scope][AND file_type])
-    └── symbol_index::search_symbols(store, repo_id, query)
+    └── symbol_index::search_symbols(store, repo_id, query, symbol_type, scope, file_type)
 
 tools::call_tool("symbol_search", args)
 ├── (senza repo_id) → come sopra via registry + open_repo_store
 └── (con repo_id)
-    ├── symbol_index::get_symbol_details(store, repo_id, name)
-    │   └── KnowledgeStore::query(symbols JOIN files WHERE name = ?)
+    ├── symbol_index::query_symbol_details(store, repo_id, name, symbol_type)
+    │   └── KnowledgeStore::query(symbols JOIN files; exact qualified → exact name → substring)
     └── dependency_graph::get_callers(store, repo_id, name)         → §10
 ```
 
@@ -340,11 +346,10 @@ tools::call_tool("dependency_graph", args)
     ├── tools::guarded_path(...) o weakly_canonical                 → §4
     ├── dependency_graph::get_dependencies(store, repo_id, path)
     │   └── KnowledgeStore::query(target_path WHERE dep_type != 'call')
-    ├── dependency_graph::get_all_dependencies(store, repo_id, path)   (depth>1)
-    │   ├── ankerl::unordered_dense::set visited
-    │   └── ⟲ BFS: get_dependencies per ogni nodo scoperto
-    └── dependency_graph::get_dependents(store, repo_id, path)
-        └── KnowledgeStore::query(source_path WHERE target_path=? AND dep_type != 'call')
+    ├── dependency_graph::get_all_dependencies(store, repo_id, path)   (depth>1, direction=out)
+    │   └── bounded BFS + discovered set, output {paths,truncated}
+    └── dependency_graph::get_all_dependents(store, repo_id, path)   (depth>1, direction=in)
+        └── reverse BFS over include/import edges, output {paths,truncated}
 ```
 
 ---
@@ -407,10 +412,11 @@ tests/test_main.cpp::main()
 | `main` | `server::init`, `server::run` |
 | `server::run` | `server::handle_request` |
 | `server::handle_request` | `server::make_result`, `server::make_error`, `tools::list_tools`, `tools::call_tool` |
-| `tools::call_tool` | `tools::resolve_repo`, `tools::guarded_path`, `tools::tool_result`, `tools::tool_error`, `tools::execute_shell`, `tools::attach_dependents_report`, `repository::lookup_repository`, `repository::get_or_create_repository`, `repository::open_repo_store`, `indexer::index_file`, `indexer::index_snapshot`, `indexer::index_repository`, `parser::get_language_from_extension`, `symbol_index::*`, `dependency_graph::*`, `summary_store::*`, `file_utils::read_lines/write_file/read_file`, `path_utils::file_exists`, `content_hasher::compute_file_hash` (DEP-03: nessun `cache_manager::CacheManager::*` — l'invalidazione dei dipendenti non e' piu' un compito degli handler) |
+| `tools::call_tool` | `tools::resolve_repo`, `tools::guarded_path`, `tools::tool_result`, `tools::tool_error`, `tools::attach_dependents_report`, `repository::lookup_repository`, `repository::get_or_create_repository`, `repository::open_repo_store`, `indexer::index_file`, `indexer::index_snapshot`, `indexer::index_repository`, `parser::get_language_from_extension`, `symbol_index::*`, `dependency_graph::*`, `summary_store::*`, `file_utils::read_lines/write_file/read_file`, `path_utils::file_exists`, `content_hasher::compute_file_hash` (DEP-03: nessun `cache_manager::CacheManager::*` — l'invalidazione dei dipendenti non e' piu' un compito degli handler) |
 | `tools::resolve_repo` | `repository::lookup_repository`, `repository::get_or_create_repository`, `KnowledgeStore::open` |
 | `tools::guarded_path` | `path_utils::is_within_repository` |
-| `tools::execute_shell` | `tools::shell_quote`, `file_utils::read_file` |
+| `tools::handle_execute` *(SEC-01/02)* | `tools::execute_allowed_by_environment`, `tools::env_number`, `process_runner::run_shell` (nessun `std::system`) |
+| `process_runner::run_shell` *(SEC-01/02)* | `mkstemp`/`unlink`, `pipe`+`fcntl(FD_CLOEXEC)`, `fork`, `setpgid`, `chdir`, `setrlimit`, `dup2`, `execv`, `waitpid`, `kill(-pgid)`, `process_runner::read_capture`, `process_runner::apply_limit`, `process_runner::child_setup`, `process_runner::signal_name_of` |
 | `indexer::index_file` *(wrapper, IDX-03)* | `path_utils::get_extension`, `parser::get_language_from_extension`, `parser::detail::read_file_content`, `indexer::index_snapshot` |
 | `indexer::index_snapshot` *(DEP-03)* | `path_utils::get_extension`, `parser::get_language_from_extension`, `content_hasher::compute_string_hash`, `KnowledgeStore::query` (gate supersessione), `cache_manager::collect_dependents`, `cache_manager::reap_dependent`, `parser::parse_file(path, lang, content)`, `KnowledgeStore::execute/query` |
 | `indexer::index_dependent_chain` *(DEP-03)* | `indexer::index_snapshot(…, force_propagate=true)` |
@@ -435,7 +441,7 @@ tests/test_main.cpp::main()
 | `cache_manager::invalidate` | `cache_manager::collect_dependents`, `KnowledgeStore::Transaction` + `reap_dependent` |
 | `cache_manager::invalidate_transitive` *(deprecato)* | `KnowledgeStore::query` + `execute` ×2 per dipendente |
 | `cache_manager::get_stale_files` | `KnowledgeStore::query`, `content_hasher::compute_file_hash` |
-| `dependency_graph::get_all_dependencies` | `dependency_graph::get_dependencies` (BFS) |
+| `dependency_graph::get_all_dependencies` / `get_all_dependents` | bounded forward/reverse BFS over file include/import edges |
 | `dependency_graph::get_callees`/`get_callers` | `dependency_graph::symbol_edges` → `symbol_match_sql` |
 | `summary_store::store_file_summary` | `KnowledgeStore::query` + transazione RAII (`Transaction::exec` ×2) |
 | `symbol_index::*` | `KnowledgeStore::query` |

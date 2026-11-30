@@ -9,8 +9,12 @@
 #include "utils/perf_metrics.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <filesystem>
+#include <map>
+#include <optional>
+#include <sstream>
 
 namespace tools {
 
@@ -192,6 +196,281 @@ std::string guarded_path(const repository::RepoInfo& repo, const std::string& fi
     if (ec) return "";
     if (!path_utils::is_within_repository(repo.root_path, abs.string())) return "";
     return abs.string();
+}
+
+// ---- argument contract validation (MCP-01 / MCP-02) ----
+
+namespace {
+
+// A property's declared JSON type, as published in the schema.
+std::string declared_type(const json& prop) {
+    auto it = prop.find("type");
+    if (it == prop.end() || !it->is_string()) return "";
+    return it->get<std::string>();
+}
+
+// Values a property's enum declares, or an empty array when it has none.
+json allowed_values(const json& prop) {
+    auto it = prop.find("enum");
+    if (it == prop.end() || !it->is_array()) return json::array();
+    return *it;
+}
+
+// What a domain violation costs. Stated per argument because an enum is where a
+// tool's behaviour is most easily guessed wrong, and MCP-02 is about exactly that.
+std::string enum_violation_note(const std::string& key) {
+    if (key == "direction")
+        return "'out' follows what the target includes or imports, 'in' what includes or imports "
+               "the target, 'both' the union.";
+    if (key == "analysis_type")
+        return "'stats' answers only line and comment counts, 'symbols' only per-type symbol counts; "
+               "omit it for both.";
+    return "Values this tool understands are the ones listed; anything else is refused rather than "
+           "answered as if a filter had been applied.";
+}
+
+// Does the value match the declared type? `null` is accepted as "argument not
+// provided": several handlers test `contains(...)`, so a client that sends an
+// explicit null for an optional argument already behaved as if it had omitted
+// it. Rejecting that would be noise, not information.
+bool type_matches(const std::string& type, const json& value) {
+    if (value.is_null()) return true;
+    if (type == "string") return value.is_string();
+    if (type == "integer") return value.is_number_integer();
+    if (type == "number") return value.is_number();
+    if (type == "boolean") return value.is_boolean();
+    if (type == "array") return value.is_array();
+    if (type == "object") return value.is_object();
+    return true; // Undeclared/unrecognised type description: nothing to check.
+}
+
+std::string type_name(const json& value) {
+    if (value.is_object()) return "object";
+    if (value.is_array()) return "array";
+    if (value.is_string()) return "string";
+    if (value.is_boolean()) return "boolean";
+    if (value.is_number_integer()) return "integer";
+    if (value.is_number()) return "number";
+    if (value.is_null()) return "null";
+    return "unknown";
+}
+
+std::string joined(const json& arr, const std::string& separator) {
+    std::ostringstream out;
+    for (size_t i = 0; i < arr.size(); ++i) {
+        if (i) out << separator;
+        out << arr[i].dump();
+    }
+    return out.str();
+}
+
+} // namespace
+
+// MCP-01: the argument names each handler really reads, listed per tool. The two
+// lists — published schema and this table — are cross-checked at every call, and
+// the tools test asserts them equal for every argument each tool answers. An
+// argument cannot be advertised while nothing applies it, which is MCP-01's exact
+// failure: an agent sends `symbol_type`, believes it filtered, and receives
+// unfiltered results. When a handler starts honouring a parameter, add it here in
+// the same change.
+std::vector<std::string> honored_arguments_for(const std::string& tool_name) {
+    static const std::map<std::string, std::vector<std::string>> honored = {
+        {"repository_search", {"query", "scope", "file_type", "symbol_type", "limit", "offset"}},
+        {"symbol_search", {"name", "symbol_type", "limit", "offset"}},
+        {"file_content", {"file_path", "start_line", "end_line"}},
+        {"dependency_graph", {"file_path", "symbol", "direction", "depth", "limit", "offset"}},
+        {"summary", {"file_path", "write", "model_version", "prompt_version"}},
+        {"symbol_summary", {"file_path", "symbol", "symbol_type", "write", "model_version",
+                            "prompt_version", "limit", "offset"}},
+        {"index", {"path", "file_path"}},
+        {"file_tree", {"path", "max_depth"}},
+        {"edit", {"file_path", "start_line", "end_line", "new_content"}},
+        {"execute", {"command", "timeout_ms"}},
+        {"code_analysis", {"file_path", "analysis_type"}},
+    };
+    auto it = honored.find(tool_name);
+    if (it == honored.end()) return {};
+    std::vector<std::string> arguments = it->second;
+    if (std::find(arguments.begin(), arguments.end(), "path") == arguments.end())
+        arguments.push_back("path"); // shared repository-root routing, read by resolve_repo()
+    return arguments;
+}
+
+// The declared properties of a tool, or an empty object when it declares none.
+json declared_properties(const std::string& tool_name) {
+    const json* schema = find_tool_schema(tool_name);
+    if (!schema || !schema->contains("inputSchema")) return json::object();
+    const json& input_schema = schema->at("inputSchema");
+    return input_schema.contains("properties") ? input_schema["properties"] : json::object();
+}
+
+// Every argument name this tool honours: handler-owned names plus repo_id/path,
+// which resolve_repo() reads before dispatch for every tool.
+json accepted_arguments(const std::string& tool_name) {
+    json accepted = json::array({"repo_id"});
+    for (const auto& name : honored_arguments_for(tool_name)) accepted.push_back(name);
+    return accepted;
+}
+
+// Declared in the published schema but absent from this table: the drift the
+// guard exists to catch. Refusing the call is the only honest answer — applying
+// nothing while returning results would reproduce MCP-01.
+std::string unimplemented_argument(const std::string& tool_name, const json& properties,
+                                   const std::string& key) {
+    if (!properties.contains(key)) return ""; // not declared: an unknown argument, reported as such
+    for (const auto& name : honored_arguments_for(tool_name))
+        if (name == key) return ""; // the handler reads it
+    if (key == "repo_id" || key == "path") return ""; // honoured globally, or as the tool's own input
+    return "Tool " + tool_name + " declares \"" + key + "\" in its input schema, but this build has no "
+         "handler reading it: the argument would be silently ignored, so the call is refused instead "
+         "of answered with unfiltered results. Accepted arguments: "
+         + accepted_arguments(tool_name).dump() + ".";
+}
+
+// A declared optional argument sent as an explicit null means "not provided".
+// Several handlers read optionals as contains(key) ? get<T>(), which throws on
+// null, while handlers using value(key, default) already treat null as absent.
+// Dropping the nulls once, here, means no handler has to test for them, and a
+// client (or MCP scaffolding) that serialises unused optionals as null is not
+// rejected for the shape of its request. Unknown null arguments stay visible so
+// validate_arguments() can still name them.
+std::optional<json> drop_null_optionals(const std::string& tool_name, const json& arguments) {
+    if (!arguments.is_object()) return std::nullopt;
+    const json properties = declared_properties(tool_name);
+    bool has_droppable_null = false;
+    for (auto it = arguments.begin(); it != arguments.end(); ++it) {
+        const std::string key = it.key();
+        const bool mcp_metadata = !key.empty() && key[0] == '_';
+        if (!mcp_metadata && it.value().is_null() && properties.contains(key))
+            has_droppable_null = true;
+    }
+    if (!has_droppable_null) return std::nullopt;
+
+    json kept = arguments;
+    for (auto it = kept.begin(); it != kept.end();) {
+        const std::string key = it.key();
+        const bool mcp_metadata = !key.empty() && key[0] == '_';
+        if (!mcp_metadata && it.value().is_null() && properties.contains(key))
+            it = kept.erase(it);
+        else
+            ++it;
+    }
+    return kept;
+}
+
+std::string validate_arguments(const std::string& tool_name, const json& arguments) {
+    const json* schema = find_tool_schema(tool_name);
+    if (!schema) return ""; // Unknown tools are rejected by call_tool() with their own message.
+
+    if (!arguments.is_object())
+        return "Invalid arguments for " + tool_name + ": expected an object of named arguments, got "
+               + type_name(arguments) + ".";
+
+    const json accepted = accepted_arguments(tool_name);
+    const std::string accepted_list = joined(accepted, ", ");
+    const json properties = declared_properties(tool_name);
+    const json required = schema->contains("inputSchema") && schema->at("inputSchema").contains("required")
+                              ? schema->at("inputSchema")["required"] : json::array();
+
+    // 1. Unknown arguments, and declared-but-unimplemented ones. MCP-01's root
+    //    cause is silent acceptance: an agent sends a filter it believes applies
+    //    and the server ignores it. Both shapes are refused, with different
+    //    messages. Keys prefixed '_' are MCP client metadata (`_meta`,
+    //    `_progressToken`), not tool input.
+    for (auto it = arguments.begin(); it != arguments.end(); ++it) {
+        const std::string key = it.key();
+        if (!key.empty() && key[0] == '_') continue;
+        std::string drift = unimplemented_argument(tool_name, properties, key);
+        if (!drift.empty()) return drift;
+        bool known = false;
+        for (const auto& name : accepted)
+            if (name.get<std::string>() == key) { known = true; break; }
+        if (known) continue;
+        std::string message = "Unknown argument for " + tool_name + ": \"" + key
+                            + "\" is not an argument this tool reads. Accepted arguments: "
+                            + accepted_list + ".";
+        // Suggest the closest accepted name: `symboltype` or `symbol_types` is
+        // almost always meant to be a filter the tool does implement, and naming
+        // it is more actionable than listing them all.
+        auto fold = [](std::string s) {
+            for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (s.size() > 3 && s.back() == 's') s.pop_back(); // plural typo: symbol_types -> symbol_type
+            return s;
+        };
+        std::string best;
+        size_t best_prefix = 0;
+        size_t best_distance = 0;
+        for (const auto& name : accepted) {
+            const std::string candidate = name.get<std::string>();
+            std::string left = fold(key), right = fold(candidate);
+            if (left.empty() || right.empty()) continue;
+            size_t common = 0;
+            while (common < left.size() && common < right.size() && left[common] == right[common]) ++common;
+            if (common < 3) continue; // too little in common to be more than a coincidence
+            size_t distance = left.size() > right.size() ? left.size() - right.size()
+                                                         : right.size() - left.size();
+            if (common > best_prefix || (common == best_prefix && distance < best_distance)) {
+                best = candidate; best_prefix = common; best_distance = distance;
+            }
+        }
+        if (!best.empty()) message += " Did you mean \"" + best + "\"?";
+        return message;
+    }
+
+    // 2. Declared argument with the wrong JSON type. A handler reading it with
+    //    get<T>() would throw, and the exception would reach the JSON-RPC layer as
+    //    a transport-level -32600 — an error an agent cannot act on.
+    for (auto it = arguments.begin(); it != arguments.end(); ++it) {
+        if (!properties.contains(it.key())) continue;
+        const std::string type = declared_type(properties[it.key()]);
+        if (type.empty() || type_matches(type, it.value())) continue;
+        std::string message = "Invalid argument for " + tool_name + ": \"" + it.key() + "\" must be of type "
+                    + type + " (as declared by this tool's schema); received "
+                            + type_name(it.value()) + ".";
+        if (type == "integer") message += " Send the number unquoted, e.g. \"" + it.key() + "\": 50.";
+        return message;
+    }
+
+    // repo_id is honoured for every tool (see accepted_arguments), so its type is
+    // checked here even though it is not a per-tool schema property.
+    if (arguments.contains("repo_id") && !arguments["repo_id"].is_null() && !arguments["repo_id"].is_string())
+        return "Invalid argument for " + tool_name + ": \"repo_id\" must be a string; received "
+             + type_name(arguments["repo_id"]) + ".";
+
+    // 3. Enum-valued argument outside its declared domain. MCP-02 asked for
+    //    descriptions to match behaviour: a value outside the domain cannot do
+    //    what the tool describes, so it is named instead of answered as if a
+    //    valid filter had been applied.
+    for (auto it = arguments.begin(); it != arguments.end(); ++it) {
+        if (!properties.contains(it.key())) continue;
+        const json& prop = properties[it.key()];
+        const json& value = it.value();
+        const json allowed = allowed_values(prop);
+        if (allowed.empty() || value.is_null()) continue;
+        bool ok = false;
+        for (const auto& candidate : allowed) {
+            if (candidate == value) { ok = true; break; }
+        }
+        if (ok) continue;
+        return "Invalid argument for " + tool_name + ": \"" + it.key() + "\" must be one of: "
+             + joined(allowed, ", ") + "; received " + value.dump() + ". "
+             + enum_violation_note(it.key());
+    }
+
+    // 4. Missing required argument. A distinct shape, because the fix is to add
+    //    the field the message names.
+    for (const auto& name : required) {
+        const std::string key = name.get<std::string>();
+        if (arguments.contains(key) && !arguments[key].is_null()) continue;
+        std::string message = "Missing required argument for " + tool_name + ": \"" + key + "\".";
+        auto prop_it = properties.find(key);
+        if (prop_it != properties.end() && prop_it->contains("description"))
+            message += " " + prop_it->at("description").get<std::string>();
+        message += " Accepted arguments: " + accepted_list + ".";
+        return message;
+    }
+
+    return "";
 }
 
 // ---- self-healing index gate ----

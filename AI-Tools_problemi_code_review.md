@@ -36,16 +36,17 @@ individuati, organizzandoli per priorità.
 | SUM-01 | Risolto                             | Knowledge store    | Le summary sono a livello di file, non di funzione/simbolo |
 | SUM-02 | Risolto                             | Knowledge store    | La repository summary non è legata a una versione effettiva dei contenuti |
 | SUM-04 | Risolto                             | Knowledge store    | Summary senza provenienza, timestamp o stato di verifica esplicito |
-| MCP-01 | Media                               | Tool API           | Alcuni parametri dichiarati nello schema non vengono applicati |
-| MCP-02 | Media                               | Tool API           | La descrizione di alcune ricerche non corrisponde al comportamento effettivo |
+| MCP-01 | Risolto                             | Tool API           | Alcuni parametri dichiarati nello schema non vengono applicati |
+| MCP-02 | Risolto                             | Tool API           | La descrizione di alcune ricerche non corrisponde al comportamento effettivo |
 | MCP-03 | Media                               | Context efficiency | `file_content` restituisce il file intero se non vengono specificati intervalli |
 | PAR-01 | Media                               | Parser             | Il fallback regex per linguaggi non riconosciuti non risulta raggiungibile nel flusso ordinario |
 | PAR-02 | Media                               | Call graph         | Le chiamate sono risolte principalmente per nome e possono essere ambigue |
 | PAR-03 | Media                               | Call graph         | La ricerca SQL con `LIKE` può produrre corrispondenze imprecise |
 | FS-01  | Media                               | Filesystem         | La scansione incrementale continua a dover attraversare e verificare i file |
 | FS-02  | Media                               | Filesystem         | Le esclusioni delle directory non equivalgono a una gestione completa di `.gitignore` |
-| SEC-01 | Alta se usato con agenti non fidati | Sicurezza          | Il tool `execute` usa `std::system` e non costituisce un sandbox |
-| SEC-02 | Bassa/Media                         | Sicurezza          | Interpretazione dell'exit status senza verificare prima il tipo di terminazione |
+| FS-02  | Media                               | Filesystem         | Le esclusioni delle directory non equivalgono a una gestione completa di `.gitignore` |
+| SEC-01 | Risolto (isolamento OS escluso)   | Sicurezza          | `execute` ora bounded (limiti, timeout, cap output) ma resta non sandbox |
+| SEC-02 | Risolto                             | Sicurezza          | Interpretazione dell'exit status: terminazione classificata esplicitamente |
 
 ------------------------------------------------------------------------
 
@@ -665,6 +666,23 @@ dall'handler; 2. implementare ogni parametro dichiarato oppure
 rimuoverlo dallo schema; 3. aggiungere test per ogni filtro; 4.
 verificare che i valori non supportati producano un errore esplicito.
 
+### Risoluzione (MCP-01)
+
+I JSON Schema pubblicati da `tools/list` sono ora la fonte di verità per la
+validazione; una tabella separata dichiara gli argomenti letti dagli handler e i
+test confrontano le due liste per tutti gli 11 tool. Un argomento sconosciuto o
+dichiarato senza handler viene rifiutato come errore del tool, prima della
+risoluzione del repository; tipi ed enum errati sono nominati esplicitamente.
+I filtri `symbol_type`, `scope`, `file_type`, `analysis_type` e `depth` sono
+applicati nei percorsi single-repository e cross-repository o inversi cui si
+riferiscono. `path` è dichiarato come routing comune per la root del repository;
+`repo_id` resta obbligatorio dove lo schema o il modello di sicurezza lo richiede.
+
+Regressioni in `tests/test_tools.cpp`: guardia schema-handler, nome sconosciuto,
+tipo errato, enum fuori dominio, filtri per tipo/file type, ricerca
+cross-repository, modalità di `code_analysis`, reverse BFS e `depth` non
+applicato al call graph.
+
 ------------------------------------------------------------------------
 
 ## MCP-02 --- Descrizione dei tool non sempre coerente con il comportamento
@@ -689,6 +707,17 @@ Schema; - comportamento dell'handler; - test.
 
 Distinguere chiaramente ricerca per pattern, ricerca esatta e recupero
 tramite ID stabile.
+
+### Risoluzione (MCP-02)
+
+`symbol_search` implementa e dichiara l'ordine `qualified_name` esatto, nome bare
+esatto, quindi substring; restituisce solo la tier più forte per repository e
+riporta `match_mode`. Un match substring è esplicitamente approssimativo e
+include un hint; il qualified name compare nell'output quando differisce dal
+nome bare. Le descrizioni di `repository_search`, `dependency_graph` e
+`code_analysis`, i JSON Schema e `docs/05-tools.md` sono stati riallineati al
+comportamento. Il call graph resta name-based e la descrizione dichiara che non
+risolve overload semanticamente (PAR-02).
 
 ------------------------------------------------------------------------
 
@@ -883,7 +912,56 @@ directory generate o molto grandi.
 
 **Priorità: Alta se il server è usato con agenti non fidati o autonomi**
 
-### Comportamento osservato
+> **Risolto (2026-11-29) — nel modello "esecuzione bounded", non "isolata".**
+> `std::system` è stato sostituito da un wrapper interno `process_runner`
+> (`src/utils/process_runner.{h,cpp}`): `fork` + `execv("/bin/sh", {sh, -c, cmd})`
+> con le guardie applicate nel figlio prima di `exec`. Scelta di scope esplicita:
+> timeout, limiti di risorsa e cap di output vengono applicati; l'isolamento OS
+> (seccomp/namespaces/bubblewrap, restrizioni filesystem/rete) è deliberatamente
+> escluso e dichiarato nella documentazione. Questo contiene le conseguenze "consumare
+> risorse senza limiti" e "processo che sopravvive alla richiesta" elencate sotto,
+> ma NON rende `execute` una sandbox: la risposta del tool ora lo dichiara in un
+> campo `isolation` esplicito.
+
+**Intervento applicato**
+
+- `process_runner::run_shell(command, options)` è ora l'unica via di esecuzione;
+  `execute_shell`, `shell_quote` e `make_temp_file` sono rimossi dal layer tool
+  (la cattura avviene su fd privati creati con `mkstemp`+unlink, non su path
+  quoted passate a una shell).
+- Working directory: `chdir` nel figlio — il confine resta la root del repo
+  (`repo_id` obbligatorio).
+- **Timeout wall-clock** con watchdog: `waitpid(WNOHANG)` periodico fino al
+  deadline; scaduto, `kill(-pgid, SIGKILL)` — il comando e i suoi discendenti
+  muoiono, nessun orfano sopravvive alla richiesta. stdin è `/dev/null`: un
+  comando non può bloccare il tool chiedendo input.
+- **Limiti di risorsa** (`setrlimit`, mai più larghi dell'hard limit esistente):
+  `RLIMIT_NOFILE` attivo di default (4096); `RLIMIT_AS` / `RLIMIT_CPU` /
+  `RLIMIT_FSIZE` opt-in via ambiente (`RLIMIT_AS` romperebbe build pesanti
+  legittime, quindi non è di default).
+- **Cap di output**: stdout/stderr limitati a un numero di byte dichiarato, con
+  la dimensione reale sempre riportata (`*_bytes_total`) e flag `*_truncated`.
+  Un producer impazzito non può far esplodere l'envelope MCP.
+- **Limiti solo dall'ambiente**: gli argomenti MCP non possono impostarli;
+  l'unico argomento accettato è `timeout_ms`, che può solo abbassare il bound
+  dell'operatore o estenderlo entro un cap duro (100..600000 ms, clamped). Un
+  agente non può indebolire la guardia a cui è soggetto.
+- **Kill switch**: `AI_TOOLS_ALLOW_EXECUTE=0|false|off|no` disabilita il tool con
+  un rifiuto esplicito e distinguibile.
+- Variabili d'ambiente: `AI_TOOLS_EXECUTE_TIMEOUT_MS` (default 120000),
+  `AI_TOOLS_EXECUTE_MAX_OUTPUT_BYTES` (262144), `AI_TOOLS_EXECUTE_MAX_OPEN_FILES`
+  (4096), `AI_TOOLS_EXECUTE_MAX_MEMORY_MB` / `_MAX_CPU_SECONDS` / `_MAX_FILE_MB`
+  (off), `AI_TOOLS_ALLOW_EXECUTE`.
+
+**Verifica**: regressioni in `tests/test_tools.cpp` (kill switch, clamp di
+`timeout_ms`, timeout senza processi orfani dopo la chiamata, cap con truncation
+onesta); via server reale: `AI_TOOLS_ALLOW_EXECUTE=0` rifiuta il tool,
+`AI_TOOLS_EXECUTE_MAX_MEMORY_MB=128` produce `MemoryError` nel comando test,
+`AI_TOOLS_EXECUTE_MAX_FILE_MB=1` limita le scritture, `cmake --build` + suite
+restano verdi con i default. Resta escluso e documentato: nessun isolamento
+filesystem/rete, nessun allowlist o conferma per comando.
+
+### Comportamento osservato (prima del fix)
 
 Il tool esegue comandi tramite `std::system()` dopo aver cambiato
 directory nel repository.
@@ -895,7 +973,14 @@ può potenzialmente: - leggere file esterni al repository; - modificare
 file esterni; - accedere alla rete; - terminare o interferire con altri
 processi; - consumare risorse senza limiti.
 
-### Intervento suggerito
+(Le ultime due conseguenze — consumo senza limiti e output senza limiti, più il
+processo che sopravvive alla richiesta — sono ora contenute da timeout, rlimit e
+cap con process-group kill. Le prime tre — lettura/scrittura di file esterni,
+rete, altri processi — restano possibili per scelta di scope: `execute` non è
+una sandbox, e il tool ora lo dichiara nel campo `isolation` di ogni risposta,
+nel README e in `docs/05-tools.md` §7.)
+
+### Intervento suggerito (storico; applicato in parte)
 
 In base al modello di minaccia: - non eseguire comandi non fidati; -
 richiedere conferma esplicita per operazioni sensibili; - impostare
@@ -907,23 +992,55 @@ La documentazione deve dichiarare chiaramente che `execute` esegue
 comandi con i permessi del processo che ospita AI-Tools, salvo
 isolamento aggiuntivo.
 
+(Applicati: timeout, limiti di risorse, limiti di output, kill switch per "non
+eseguire comandi non fidati", e la dichiarazione documentale — quest'ultima ora
+soddisfatta alla lettera. Escluso deliberatamente e dichiarato: isolamento OS,
+restrizioni filesystem/rete, conferma interattiva per operazione.)
+
 ------------------------------------------------------------------------
 
 ## SEC-02 --- Interpretazione dell'exit status
 
 **Priorità: Bassa/Media**
 
-### Comportamento osservato
+> **Risolto (2026-11-29).** Il wait status è classificato, non dedotto. Il nuovo
+> `process_runner::run_shell` esamina l'esito di `waitpid` con `WIFSIGNALED` /
+> `WIFEXITED`, e la distinzione completa richiesta è ora nell'envelope MCP:
+>
+> | Condizione | `termination` | Campi |
+> |---|---|---|
+> | errore di avvio (fork/exec/chdir falliti) | `spawn_failed` | `errno`, `errno_message`, `hint` |
+> | terminazione normale | `exited` | `exit_code` (`WEXITSTATUS`, letto solo qui) |
+> | terminazione tramite segnale | `signaled` | `signal`, `signal_name` (`WTERMSIG` + nome) |
+> | timeout | `timed_out` | `signal`/`signal_name` (SIGKILL del watchdog), `hint` |
+>
+> L'errno di una `exec` fallita arriva al parent attraverso una pipe di
+> handshake `FD_CLOEXEC`: la chiusura implicita dell'estremità di scrittura da
+> parte dell'`exec` riuscita è il segnale di successo (il parent legge EOF);
+> una `exec`/`chdir` fallita ci scrive l'errno prima di `_exit(127)` (il parent
+> legge un int). Il fallimento della spawn non è più dedotto da un exit code.
+> Se `waitpid` non osserva nulla, la risposta è onesta (`spawn_failed` con
+> motivo), mai uno status derivato da un `int` non inizializzato.
+>
+> **Verifica**: regressioni in `tests/test_tools.cpp` — `kill -TERM $$` →
+> `signaled` con `SIGTERM` (15) e `exit_code: null` (prima `WEXITSTATUS` su uno
+> status signaled produceva un exit code inventato); `sleep` oltre il bound →
+> `timed_out` con SIGKILL; shell inesistente via la seam di test
+> `set_shell_path_for_tests` (stesso ruolo deterministico di `set_sql_fault` di
+> DB-01) → `spawn_failed` con `errno == ENOENT`. Coperte anche dal tool reale
+> via JSON-RPC (signal, timeout, exit≠0) nel smoke-test MCP.
+
+### Comportamento osservato (prima del fix)
 
 Il codice esaminato usa `WEXITSTATUS(rc)` dopo aver controllato soltanto
 il caso `rc == -1`.
 
-### Problema
+### Problema (prima del fix)
 
 `WEXITSTATUS` deve essere utilizzato dopo aver verificato
 `WIFEXITED(rc)`. Un processo può terminare anche a causa di un segnale.
 
-### Intervento suggerito
+### Intervento suggerito (applicato)
 
 Distinguere: - errore di avvio; - terminazione normale e relativo exit
 code; - terminazione tramite segnale; - eventuale timeout.
@@ -955,7 +1072,7 @@ problemi individuati.
 | T-08 | Errore SQLite durante una transazione (DONE: `run_db_transaction_tests`) | Alta |
 | T-09 | Overload e metodi omonimi nel call graph | Media |
 | T-10 | Directory generate e regole `.gitignore` | Media |
-| T-11 | Processo `execute` terminato da un segnale | Media |
+| T-11 | Processo `execute` terminato da un segnale (DONE: test_tools "termination classified as signaled", SEC-02; con timeout/orfani, spawn_failed e kill switch SEC-01) | Media |
 | T-12 | Modifica concorrente durante parsing/hash (DONE: run_snapshot_consistency_tests) | Media |
 | T-13 | Mtime piu' recente ma hash invariato; la copertura resta `full_fresh` e una scansione marca il record verificato (IDX-04) | Alta |
 | T-14 | Timestamp di verifica arretrato con hash invariato; una scansione raggiunge `full_fresh` senza riscrivere il file (IDX-04) | Alta |

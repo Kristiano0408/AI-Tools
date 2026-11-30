@@ -51,7 +51,7 @@ Priorità: **P1 =blocks Autonomous agent use**, P2 = degrado/quality-of-life, P3
 
 **Modifiche proposte.**
 - [ ] Restituire sempre `files_total`/`symbols_total` reali anche quando l'offset è fuori range, più `offset_out_of_range: true`.
-- [ ] In `execute`, troncare stdout/stderr con limite dichiarato e flag `truncated: true` + `stdout_bytes_total`.
+- [x] In `execute`, troncare stdout/stderr con limite dichiarato e flag `truncated: true` + `stdout_bytes_total`. **(risolto con SEC-01: cap da `AI_TOOLS_EXECUTE_MAX_OUTPUT_BYTES` (default 262144), `stdout_truncated`/`stderr_truncated` + `stdout_bytes_total`/`stderr_bytes_total` reali — vedi [05-tools.md](05-tools.md) §7).**
 
 ## P2 — `repo_id` non ispezionabile
 
@@ -94,4 +94,4 @@ Priorità: **P1 =blocks Autonomous agent use**, P2 = degrado/quality-of-life, P3
 | Invalidation per simbolo dopo edit | Funziona (chirurgico: `get_symbol_summary` → `stale`, altri → `valid`) |
 | Invalidation transitiva via header | Non osservata — da verificare/sistemare (P1) |
 | `edit` autonomo | Non sicuro per un agente senza guardie (P1) |
-| Build/test (`execute`) | Solido (exit code, duration, boundary) |
+| Build/test (`execute`) | Solido e limitato (vedi la nota SEC-01): timeout con kill del process group, `setrlimit`, cap di output, `termination` classificata. Resta **non isolato**: i comandi girano con i privilegi del processo server |

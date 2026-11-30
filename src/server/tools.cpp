@@ -16,19 +16,30 @@ using namespace nlohmann;
 
 namespace tools {
 
-std::string list_tools() {
-    json tools = json::parse(R"json([
+namespace {
+
+// MCP-01/MCP-02: the tool JSON Schemas are the SINGLE source of truth for what
+// each tool accepts. Before this, the schema lived only inside list_tools() and
+// every handler re-derived the argument list by hand, so a declared parameter
+// could drift away from the code that reads it (the structural cause of MCP-01:
+// an agent sending `symbol_type` believed it filtered, and nothing applied it).
+// `call_tool()` now validates every call against this table before dispatching,
+// so an unusable argument is rejected as a tool error naming it, instead of
+// being silently ignored or raising a transport-level -32600.
+const json& tool_schemas() {
+    static const json schemas = json::parse(R"json([
         {
             "name": "repository_search",
-            "description": "Search the repository index for files and symbols. Prefer this over grep: results come from the persistent index (fast, structured). Without repo_id the search is scoped to the repositories matching the client's MCP workspace roots (roots/list); with no roots announced it falls back to all registered repositories. Every cross-repository result carries its repo_id and the result reports search_scope. Supports directory scope and file-type filters.",
+            "description": "Search indexed file paths and symbol names by substring; this searches indexed metadata, not file contents. scope and file_type filter both file and symbol results; symbol_type filters symbol results. With repo_id the search is limited to one repository; otherwise it is scoped to MCP workspace roots (roots/list), or all registered repositories if no roots were announced. Cross-repository results include repo_id. Only declared arguments are accepted.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "Search query (substring match on paths and symbol names)"},
                     "repo_id": {"type": "string", "description": "Repository ID (recommended; omit to search repositories matching the client workspace roots, or all registered ones when no roots are announced)"},
+                    "path": {"type": "string", "description": "Repository root used to resolve the target repository when repo_id is omitted."},
                     "scope": {"type": "string", "description": "Directory subtree to limit the search"},
                     "file_type": {"type": "string", "description": "Filter by file type (source, header, etc.)"},
-                    "symbol_type": {"type": "string", "description": "Filter by symbol type (class, function, etc.)"},
+                    "symbol_type": {"type": "string", "enum": ["class", "function", "async_function", "namespace", "enum", "struct", "union", "typedef", "using", "variable", "decorator", "kernel", "device_function", "host_function"], "description": "Filter symbols by parser type (class, function, async_function, namespace, enum, struct, union, typedef, using, variable, decorator, kernel, device_function, host_function)."},
                     "limit": {"type": "integer", "description": "Max results per array (default 50)"},
                     "offset": {"type": "integer", "description": "Result offset for pagination"}
                 },
@@ -37,13 +48,14 @@ std::string list_tools() {
         },
         {
             "name": "symbol_search",
-            "description": "Look up indexed symbols by name or pattern: signature, file, line range, scope. With repo_id it also returns call-graph callers of the symbol. Without repo_id, results are scoped to repositories matching the client's MCP workspace roots (all registered ones when no roots are announced).",
+            "description": "Search indexed symbols by name: exact qualified_name first, then exact bare name, then substring of either. Returns only the strongest matching tier and reports match_mode; substring results are approximate leads, not an identity claim. symbol_type filters candidates. With repo_id it also returns name-based call-graph callers; semantic overload resolution is not provided. Without repo_id, results are scoped to MCP workspace roots, or all registered repositories when no roots were announced. Only declared arguments are accepted.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name": {"type": "string", "description": "Symbol name or pattern"},
                     "repo_id": {"type": "string", "description": "Repository ID (optional; workspace-root scoped when omitted)"},
-                    "symbol_type": {"type": "string", "description": "Filter by symbol type"},
+                    "path": {"type": "string", "description": "Repository root used to resolve the target repository when repo_id is omitted."},
+                    "symbol_type": {"type": "string", "enum": ["class", "function", "async_function", "namespace", "enum", "struct", "union", "typedef", "using", "variable", "decorator", "kernel", "device_function", "host_function"], "description": "Filter by parser symbol type."},
                     "limit": {"type": "integer", "description": "Max results per array (default 50)"},
                     "offset": {"type": "integer", "description": "Result offset for pagination"}
                 },
@@ -58,6 +70,7 @@ std::string list_tools() {
                 "properties": {
                     "file_path": {"type": "string", "description": "Path to the file (absolute, or relative to repo root)"},
                     "repo_id": {"type": "string", "description": "Repository ID (optional; resolved from path, workspace roots, or cwd when omitted)"},
+                    "path": {"type": "string", "description": "Repository root used to resolve the target repository when repo_id is omitted."},
                     "start_line": {"type": "integer", "description": "First line to return (1-based, optional)"},
                     "end_line": {"type": "integer", "description": "Last line to return (1-based inclusive, optional)"}
                 },
@@ -66,14 +79,15 @@ std::string list_tools() {
         },
         {
             "name": "dependency_graph",
-            "description": "Dependency analysis from the persisted graph. Files: include/import edges (direction in/out/both, depth>1 transitive). With 'symbol': call-graph callers/callees extracted from AST call edges. Use to answer 'who calls X' or 'what breaks if I change this file'.",
+            "description": "Dependency analysis from the persisted graph. File queries traverse include/import edges: direction=out returns what the file depends on; direction=in returns files that depend on it; both returns both. depth=1 is direct; depth>1 traverses transitively in both directions with a safety cap, reported if reached. With symbol, returns direct name-based call-graph callers/callees; depth>1 is not applied and the response says so. Provide file_path or symbol (symbol queries require repo_id). Only declared arguments are accepted.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "file_path": {"type": "string", "description": "Path to the file"},
                     "symbol": {"type": "string", "description": "Symbol name (file_path optional when given)"},
                     "repo_id": {"type": "string", "description": "Repository ID (required for symbol queries)"},
-                    "direction": {"type": "string", "enum": ["in", "out", "both"], "description": "in=what target depends on, out=what depends on target"},
+                    "path": {"type": "string", "description": "Repository root used to resolve the target repository when repo_id is omitted."},
+                    "direction": {"type": "string", "enum": ["in", "out", "both"], "description": "out=dependencies of the target; in=dependents of the target; both=both directions."},
                     "depth": {"type": "integer", "description": "Traversal depth (1=direct, >1=transitive)"},
                     "limit": {"type": "integer", "description": "Max edges per array (default 100)"},
                     "offset": {"type": "integer", "description": "Result offset for pagination"}
@@ -88,6 +102,7 @@ std::string list_tools() {
                 "properties": {
                     "file_path": {"type": "string", "description": "File path (optional for repo summary)"},
                     "repo_id": {"type": "string", "description": "Repository ID"},
+                    "path": {"type": "string", "description": "Repository root used to resolve the target repository when repo_id is omitted."},
                     "write": {"type": "string", "description": "Summary text to store (attaches to the file's content hash, or to the repository knowledge revision when file_path is omitted)"},
                     "model_version": {"type": "string", "description": "Provenance: model that produced the text (recorded, and returned on reads)"},
                     "prompt_version": {"type": "string", "description": "Provenance: prompt/format version used (recorded, and returned on reads)"}
@@ -103,8 +118,9 @@ std::string list_tools() {
                 "properties": {
                     "repo_id": {"type": "string", "description": "Repository ID"},
                     "file_path": {"type": "string", "description": "File path (required for write; omit to read/list across the repository)"},
+                    "path": {"type": "string", "description": "Repository root used to resolve the target repository when repo_id is omitted."},
                     "symbol": {"type": "string", "description": "Qualified name (preferred) or bare name; required with write"},
-                    "symbol_type": {"type": "string", "description": "Filter by symbol type (disambiguates overloads/same-name matches)"},
+                    "symbol_type": {"type": "string", "enum": ["class", "function", "async_function", "namespace", "enum", "struct", "union", "typedef", "using", "variable", "decorator", "kernel", "device_function", "host_function"], "description": "Filter candidates by parser symbol type (disambiguates overloads/same-name matches)."},
                     "write": {"type": "string", "description": "Summary text for this symbol (associates with the live body hash)"},
                     "model_version": {"type": "string", "description": "Provenance: model that produced the text"},
                     "prompt_version": {"type": "string", "description": "Provenance: prompt/format version used"},
@@ -146,6 +162,7 @@ std::string list_tools() {
                 "properties": {
                     "file_path": {"type": "string", "description": "Path to the file"},
                     "repo_id": {"type": "string", "description": "Repository ID (optional; resolved from path, workspace roots, or cwd when omitted)"},
+                    "path": {"type": "string", "description": "Repository root used to resolve the target repository when repo_id is omitted."},
                     "start_line": {"type": "integer", "description": "First line to replace (1-based)"},
                     "end_line": {"type": "integer", "description": "Last line to replace (1-based inclusive)"},
                     "new_content": {"type": "string", "description": "Replacement content"}
@@ -155,47 +172,81 @@ std::string list_tools() {
         },
         {
             "name": "execute",
-            "description": "Execute a build/test/verification command in the repository root (boundary enforced). Returns stdout, stderr, exit code, duration. Errors are never swallowed.",
+            "description": "Execute a build/test/verification command in the repository root (boundary enforced). NOT a sandbox: the command runs with the privileges of the process hosting AI-Tools, with no filesystem or network isolation. What is enforced: a wall-clock timeout (an expired command is SIGKILLed with its whole process group), resource limits (RLIMIT_NOFILE always; memory/CPU/file-size opt-in via the environment), and a byte cap on stdout/stderr with the full sizes reported. The result classifies how the run ended: termination 'exited' (exit_code present only then), 'signaled' (signal + signal_name), 'timed_out', or 'spawn_failed' (errno) — a nonzero exit is the command's result, never a tool error. Limits come from AI_TOOLS_EXECUTE_* environment variables, not from arguments, so a client cannot weaken them (timeout_ms may only lower the configured bound, or extend it up to 600s). Set AI_TOOLS_ALLOW_EXECUTE=0 to disable this tool entirely.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "command": {"type": "string", "description": "Shell command to execute"},
-                    "repo_id": {"type": "string", "description": "Repository ID (command runs in its root)"}
+                    "repo_id": {"type": "string", "description": "Repository ID (command runs in its root)"},
+                    "path": {"type": "string", "description": "Repository root used to resolve the target repository when repo_id is omitted."},
+                    "timeout_ms": {"type": "integer", "description": "Optional wall-clock bound in ms (100..600000). Can only lower the configured bound; extend up to 600000."}
                 },
                 "required": ["command", "repo_id"]
             }
         },
         {
             "name": "code_analysis",
-            "description": "Analyze code for size, comments, and symbol statistics. Stale or never-indexed files are re-parsed first; when that supersedes a different version, the invalidated dependents are reported.",
+            "description": "Analyze a file. analysis_type=stats returns line/comment counts; analysis_type=symbols returns counts by indexed symbol type; omit it for both. Symbol counts use the live indexed record for this repository. A stale or never-indexed file is re-parsed first; invalidated dependents are reported. Only declared arguments are accepted.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "file_path": {"type": "string", "description": "File path"},
                     "repo_id": {"type": "string", "description": "Repository ID"},
-                    "analysis_type": {"type": "string", "description": "Type of analysis (stats, symbols)"}
+                    "path": {"type": "string", "description": "Repository root used to resolve the target repository when repo_id is omitted."},
+                    "analysis_type": {"type": "string", "enum": ["stats", "symbols"], "description": "Which analysis to run: 'stats' = line/comment counts only, 'symbols' = per-type symbol counts only. Omit for both."}
                 },
                 "required": ["file_path"]
             }
         }
     ])json");
+    return schemas;
+}
 
-    return tools.dump();
+} // namespace
+
+const json* find_tool_schema(const std::string& tool_name) {
+    for (const auto& tool : tool_schemas())
+        if (tool.value("name", "") == tool_name) return &tool;
+    return nullptr;
+}
+
+std::string list_tools() {
+    return tool_schemas().dump();
 }
 
 std::string call_tool(const std::string& tool_name, const json& arguments) {
     PERF_SCOPE("tools.call_tool." + tool_name);
     PERF_COUNTER("tools.call_tool.total");
+
+    if (!find_tool_schema(tool_name)) return tool_error("Unknown tool: " + tool_name);
+
+    // MCP-01: validate BEFORE resolving the repository. resolve_repo() itself
+    // reads arguments["repo_id"] unguarded, so a malformed repo_id would raise
+    // and surface as a transport-level -32600 at the JSON-RPC layer — an opaque
+    // error an agent cannot act on. A rejected argument is a tool error that
+    // names it and lists what the tool accepts.
+    //
+    // Declared optional arguments sent as explicit null mean "not provided"; they
+    // are dropped here once, so no handler has to test for null (several read
+    // optionals as contains(key) ? get<T>(), which would throw).
+    std::optional<json> normalized = drop_null_optionals(tool_name, arguments);
+    const json& effective = normalized ? *normalized : arguments;
+
+    {
+        std::string problem = validate_arguments(tool_name, effective);
+        if (!problem.empty()) return tool_error(problem);
+    }
+
     // Per-repository store: resolved from repo_id or a path argument
     knowledge_store::KnowledgeStore store;
-    std::string repo_id = resolve_repo(arguments, store);
+    std::string repo_id = resolve_repo(effective, store);
 
     repository::RepoInfo repo;
     if (!repo_id.empty()) {
         repo = repository::lookup_repository(repo_id);
     }
 
-    ToolContext ctx{store, repo_id, repo, arguments};
+    ToolContext ctx{store, repo_id, repo, effective};
 
     if (tool_name == "repository_search") return handle_repository_search(ctx);
     if (tool_name == "symbol_search") return handle_symbol_search(ctx);

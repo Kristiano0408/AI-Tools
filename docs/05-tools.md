@@ -15,7 +15,7 @@ Risposta (payload MCP standard):
 ```
 `isError:true` = errore del tool (il testo è il messaggio). Errori di trasporto: `-32600` (richiesta malformata), `-32601` (metodo sconosciuto), `-32602` (parametri mancanti).
 
-Convenzione repository: quasi tutti i tool accettano `repo_id`; se manca, molti accettano `path` da cui deducono la root. Se serve un repository e non è risolvibile → errore del tool.
+Convenzione repository: i tool accettano `repo_id` oppure `path` (root del repository, usata per risolverlo); se mancano entrambi, le ricerche senza repository esplicito usano i workspace root MCP o tutti i repository registrati. `path` non sostituisce un `repo_id` esplicitamente richiesto da `execute` o dai tool summary. Gli argomenti non dichiarati e i valori di tipo/enum errati vengono rifiutati come errori del tool, non ignorati.
 
 ---
 
@@ -67,9 +67,9 @@ Risposta reale:
 
 ## 3. `repository_search` — ricerca file + simboli
 
-**Input**: `query` (obbligatorio), `repo_id?`, `scope?` (sottotree directory), `file_type?`.
+**Input**: `query` (obbligatorio), `repo_id?`, `path?` (root per risolvere il repository), `scope?` (sottotree directory), `file_type?`, `symbol_type?` (`class`, `function`, `async_function`, `namespace`, `enum`, `struct`, `union`, `typedef`, `using`, `variable`, `decorator`, `kernel`, `device_function`, `host_function`), `limit?`, `offset?`.
 **Output**: `{files:[{path,language,line_count}], symbols:["name (type) in path:line", ...]}`.
-Senza `repo_id` cerca in **tutti** i repository registrati.
+`scope` e `file_type` filtrano sia i file sia i simboli; `symbol_type` filtra i soli simboli. I filtri sono applicati anche alla ricerca cross-repository senza `repo_id`. La risposta elenca i filtri usati in `filters_applied`; una directory `scope` inesistente non produce risultati e viene segnalata. La ricerca usa path e nomi indicizzati, non il contenuto dei file.
 
 ```json
 {"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"repository_search","arguments":{"query":"indexer"}}}
@@ -81,14 +81,16 @@ Risposta reale (cross-repo):
  "symbols":["indexer (namespace) in .../src/engine/indexer.cpp:10",
             "indexer (namespace) in .../src/engine/indexer.h:8"]}
 ```
-**Nota**: la ricerca è su path e simboli indicizzati, **non** sul contenuto dei file (limitazione nota).
+**Nota**: la ricerca è su path e simboli indicizzati, **non** sul contenuto dei file.
 
 ---
 
 ## 4. `symbol_search` — dettagli simbolo + callers
 
-**Input**: `name` (obbligatorio), `repo_id?`.
-**Output**: `{symbols:[blocco testo con signature/file/scope], callers:["symbol (file)", ...]}`.
+**Input**: `name` (obbligatorio), `repo_id?`, `path?`, `symbol_type?` (stessi valori tipizzati di `repository_search`), `limit?`, `offset?`.
+**Output**: `{symbols:[blocco testo con qualified name/signature/file/scope], match_mode, callers:["symbol (file)", ...]}`. `callers` è presente solo con `repo_id`.
+
+La risoluzione applica una sola tier, dalla più forte: `exact_qualified` (qualified name esatto), `exact_name` (nome bare esatto), `substring` (parte del nome bare o qualified). `match_mode` dichiara quale tier ha prodotto i risultati; i match `substring` sono approssimativi e accompagnati da un hint. Un qualified name è incluso nell'output quando differisce dal nome bare. Il call graph resta name-based e non risolve semanticamente overload o dispatch.
 
 ```json
 {"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"symbol_search","arguments":
@@ -105,8 +107,8 @@ Risposta reale:
 
 ## 5. `dependency_graph` — grafo file o call graph simboli
 
-**Input**: `file_path` **oppure** `symbol`; `repo_id`; `direction` (`in`|`out`|`both`, default `both`); `depth` (default 1; >1 = BFS transitivo, solo file-level).
-**Output file**: `{dependencies:[...], dependents:[...]}`. **Output symbol**: `{symbol, callees:[...], callers:[...]}`.
+**Input**: `file_path` **oppure** `symbol`; `repo_id?` (obbligatorio per query symbol); `path?`; `direction` (`in`|`out`|`both`, default `both`); `depth` (default 1; >1 = BFS transitivo per file in entrambe le direzioni); `limit?`, `offset?`.
+**Output file**: `{dependencies:[...], dependents:[...], traversal}`. `out` restituisce ciò da cui il file dipende; `in` i file che dipendono dal target; `both` entrambe le direzioni. **Output symbol**: `{symbol, callees:[...], callers:[...]}`. Il call graph restituisce archi diretti; se viene passato `depth>1`, `depth_not_applied` e `depth_hint` lo rendono esplicito. Le traversate file-level riportano se il limite di sicurezza è stato raggiunto.
 
 ```json
 {"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"dependency_graph","arguments":
@@ -126,7 +128,7 @@ Risposta reale:
             "tools::call_tool (.../src/server/tools.cpp)",
             "run_store_tests (.../tests/test_store.cpp)"]}
 ```
-**Note**: i path relativi sono normalizzati ai path canonici assoluti usati nel DB; i match dei simboli accettano nome bare (`helper`) o qualificato (`indexer::helper`).
+**Note**: i path relativi sono normalizzati ai path canonici assoluti usati nel DB. Le query symbol accettano nomi bare o qualificati; il matching del call graph è approssimativo/name-based e non equivale a risoluzione semantica.
 
 ---
 
@@ -147,14 +149,41 @@ Risposta reale:
 
 ## 7. `execute` — build/test nella root del repo
 
-**Input**: `command` (obbligatorio), `repo_id` (**obbligatorio** — la cwd è la root del repo, mai un path arbitrario).
-**Output**: `{command, working_directory, exit_code, duration_ms, stdout, stderr}`.
+**Input**: `command` (obbligatorio), `repo_id` (**obbligatorio** — la cwd è la root del repo, mai un path arbitrario), `timeout_ms?` (100..600000; può solo **abbassare** il bound impostato dall'operatore, o estenderlo fino al cap duro di 600 s).
+**Output**: `{command, working_directory, termination, duration_ms, stdout, stdout_truncated, stdout_bytes_total, stderr, stderr_truncated, stderr_bytes_total, limits, isolation, exit_code?, signal?, signal_name?, errno?, errno_message?, hint?}`.
 
 ```json
 {"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"execute","arguments":
   {"repo_id":"a386c17ff522c568","command":"cmake --build build -j"}}}
 ```
-**Note**: stdout/stderr separati; exit code non-zero è un **risultato**, non un errore del tool (gli errori non sono mai inghiottiti).
+
+**Not a sandbox (SEC-01).** Il comando gira con i privilegi del processo che ospita AI-Tools: nessun isolamento filesystem o rete. Applicati invece, nel figlio prima di `exec`:
+
+| Guardia | Default | Configurazione |
+|---|---|---|
+| timeout wall-clock (poi `kill(-pgid, SIGKILL)`: nessun orfano) | 120000 ms | `AI_TOOLS_EXECUTE_TIMEOUT_MS`, `timeout_ms` per chiamata |
+| cap stdout/stderr per stream (con `*_bytes_total` reale e `*_truncated`) | 262144 byte | `AI_TOOLS_EXECUTE_MAX_OUTPUT_BYTES` |
+| `RLIMIT_NOFILE` | 4096 | `AI_TOOLS_EXECUTE_MAX_OPEN_FILES` |
+| `RLIMIT_AS` / `RLIMIT_CPU` / `RLIMIT_FSIZE` | **off** (RLIMIT_AS rompe build pesanti legittime) | `AI_TOOLS_EXECUTE_MAX_MEMORY_MB` / `_MAX_CPU_SECONDS` / `_MAX_FILE_MB` |
+| stdin = `/dev/null` | sempre | — un comando non può bloccare il tool chiedendo input |
+| kill switch del tool | abilitato | `AI_TOOLS_ALLOW_EXECUTE=0|false|off|no` |
+
+I limiti arrivano **solo** dall'ambiente, mai dagli argomenti: un client non può indebolire la guardia a cui è soggetto. Il campo `limits` ecconta i valori in vigore; `isolation` dichiara che l'esecuzione è limitata ma non isolata.
+
+**Exit status onesto (SEC-02).** `termination` è classificata — `WEXITSTATUS` è letto solo su terminazione normale:
+
+| `termination` | Campi aggiuntivi | Significato |
+|---|---|---|
+| `exited` | `exit_code` (solo qui) | terminazione normale: un exit ≠ 0 è il **risultato** del comando, non un errore del tool (gli errori non sono mai inghiottiti) |
+| `signaled` | `signal`, `signal_name` | il comando è stato ucciso da un segnale: nessun exit code inventato (`exit_code: null`) |
+| `timed_out` | `signal`/`signal_name` (SIGKILL), `hint` | bound scaduto: ucciso il processo **e il suo process group** |
+| `spawn_failed` | `errno`, `errno_message`, `hint` | fork/exec falliti: l'errno del figlio arriva al parent via pipe `CLOEXEC`; il run non è avvenuto |
+
+```json
+{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"execute","arguments":
+  {"repo_id":"a386c17ff522c568","command":"sleep 30","timeout_ms":1000}}}
+```
+→ `{"termination":"timed_out","signal":9,"signal_name":"SIGKILL","exit_code":null,"limits":{"timeout_ms":1000,...},"hint":"The command exceeded the 1000 ms bound ..."}`
 
 ---
 
@@ -231,8 +260,8 @@ Stati di lettura (nessuno e' mai un vuoto indistinguibile da un altro):
 
 ## 11. `code_analysis` — statistiche file
 
-**Input**: `file_path` (obbligatorio), `repo_id?`.
-**Output**: `{file, total_lines, code_lines, comment_lines, blank_lines, symbols:{tipo:conteggio,...}}`.
+**Input**: `file_path` (obbligatorio), `repo_id?`, `path?`, `analysis_type?` (`stats`|`symbols`; default entrambi).
+**Output**: con `stats`: `{total_lines, code_lines, comment_lines, blank_lines}`; con `symbols`: `{symbols:{tipo:conteggio,...}}`; senza `analysis_type` restituisce entrambe le sezioni. `stats` legge il file su disco; `symbols` usa l'indice vivo del repository.
 
 ```json
 {"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"code_analysis","arguments":
@@ -247,6 +276,8 @@ Stati di lettura (nessuno e' mai un vuoto indistinguibile da un altro):
 |---|---|
 | `file_content` con `../../etc/passwd` | errore del tool: "Path escapes repository boundary" |
 | `execute` senza `repo_id` | errore: richiede repo_id |
+| `execute` con `AI_TOOLS_ALLOW_EXECUTE=0` | errore esplicito: il tool è disabilitato (non un fallimento silenzioso) |
+| `execute` con `timeout_ms: 1` o `timeout_ms: 9999999` | clamp a 100 / 600000 ms (il clamp è riportato in `limits`) |
 | `edit` con `start_line=3,end_line=1` | errore: range invalido |
 | `symbol_summary` con `../../etc/passwd` | errore del tool: boundary violato |
 | `symbol_summary` con `write` senza `symbol` | errore: write richiede file_path + symbol |

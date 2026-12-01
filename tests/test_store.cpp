@@ -745,6 +745,76 @@ int run_store_tests() {
                                 repo.repo_id);
         check(!live.empty() && live[0][0] == "3", "tombstoned record stops counting as tracked knowledge");
 
+        // ---- PAR-01: one extension vocabulary decides what the index owns ----
+        // The full scan, the coverage counts and the single-file language gate
+        // all ask parser::get_language_from_extension. A declared fallback
+        // language is therefore discovered AND indexed by a full scan; a file no
+        // parser owns is invisible to the walk, so it cannot make the index look
+        // incomplete and cannot be re-indexed into existence.
+        {
+            std::string fb_root = (tmp / "fallback-lang").string();
+            fs::create_directories(fb_root);
+            repository::RepoInfo fb_repo = repository::get_or_create_repository(fb_root);
+
+            knowledge_store::KnowledgeStore fb_store;
+            check(fb_store.open(fb_repo.db_path), "fallback-language store opens");
+
+            write_file(fb_root + "/app.js",
+                       "import store from './store'\n\nfunction boot() { return store }\n");
+            write_file(fb_root + "/server.go", "package main\n\nfunc serve() int { return 0 }\n");
+            // Not source the index owns: must stay out of the index entirely.
+            write_file(fb_root + "/README.md", "# text\n");
+            write_file(fb_root + "/data.json", "{\"a\": 1}\n");
+
+            auto scan = indexer::index_repository(fb_store, fb_repo.repo_id);
+            check(scan.ok && scan.files_total == 2 && scan.files_refreshed == 2,
+                  "full scan discovers and indexes the declared fallback languages");
+
+            auto cov = indexer::repo_coverage(fb_store, fb_repo.repo_id, -1);
+            check(cov.coverage == indexer::IndexCoverage::full_fresh &&
+                      cov.files_total == 2 && cov.files_indexed == 2,
+                  "unowned extensions are not counted as indexable files (coverage stays honest)");
+
+            bool go_sym = false;
+            for (const auto& s : symbol_index::get_file_symbols(fb_store, fb_repo.repo_id,
+                                                                 fb_root + "/server.go"))
+                if (s.find("serve") != std::string::npos) go_sym = true;
+            check(go_sym, "fallback symbols persisted and queryable from a full scan");
+
+            auto js_edge = fb_store.query(
+                "SELECT dep_type FROM dependencies WHERE repo_id = ? AND source_path = ? LIMIT 1",
+                fb_repo.repo_id, fs::path(fb_root + "/app.js").string());
+            check(!js_edge.empty() && js_edge[0][0] == "import",
+                  "fallback dependency edges are recorded as imports");
+
+            // A file no parser owns stays a distinct state: re-indexing cannot
+            // create knowledge for it (neither the walk nor index_file owns it).
+            auto md_index = symbol_index::inspect_file_index(fb_store, fb_repo.repo_id, fb_root + "/README.md");
+            check(!md_index.has_live_record && !md_index.indexable,
+                  "an unowned extension is 'not indexable', not 'not yet indexed'");
+            indexer::UpdateReport md_report = indexer::index_file(fb_store, fb_root + "/README.md",
+                                                                  fb_repo.repo_id);
+            check(!md_report.indexed && md_report.skipped_language,
+                  "index_file refuses a file no parser owns instead of regex-parsing it");
+            check(fb_store.query("SELECT 1 FROM files WHERE repo_id = ? AND path = ?",
+                                 fb_repo.repo_id, fs::path(fb_root + "/README.md").string()).empty(),
+                  "an unowned file leaves no record, so no search can answer from it");
+
+            // A declared language with no record yet is the OTHER empty state:
+            // re-indexing is the fix, and the scan above is what applies it.
+            write_file(fb_root + "/late.ts", "export function lateFn() { return 1 }\n");
+            auto late_before = symbol_index::inspect_file_index(fb_store, fb_repo.repo_id, fb_root + "/late.ts");
+            check(!late_before.has_live_record && late_before.indexable,
+                  "a declared language with no record is 'not yet indexed' (re-indexing can help)");
+            auto rescan = indexer::index_repository(fb_store, fb_repo.repo_id);
+            check(rescan.ok && rescan.files_total == 3,
+                  "a newly added fallback file is picked up by the next full scan");
+            auto cov_after = indexer::repo_coverage(fb_store, fb_repo.repo_id, -1);
+            check(cov_after.coverage == indexer::IndexCoverage::full_fresh &&
+                      cov_after.files_indexed == 3,
+                  "coverage remains fresh once the added fallback file is indexed");
+        }
+
         // ---- IDX-02: deleted files stop answering searches and the graph ----
         {
             std::string del_root = (tmp / "deleted").string();

@@ -29,12 +29,14 @@ bool in_skipped_directory(const std::string& path) {
            path.find("/third_party/") != std::string::npos;
 }
 
+// PAR-01: the answer comes from the parser's extension -> language table, not
+// from a list kept here. A separate list in this file is what made the regex
+// fallback unreachable in the ordinary flow: the walk excluded an extension the
+// parser was perfectly able to handle, so its file never reached parse_file.
+// Delegating means the walk, the coverage count and the language gate below
+// cannot ever disagree about which files the index owns.
 bool indexable_extension(const std::string& path) {
-    std::string ext = path_utils::get_extension(path);
-    if (ext.empty()) return false;
-    ext = "." + ext;
-    const auto& supported = supported_source_extensions();
-    return std::find(supported.begin(), supported.end(), ext) != supported.end();
+    return parser::get_language_from_extension(path_utils::get_extension(path)) != "unknown";
 }
 
 std::string canonical_path(const std::string& path) {
@@ -449,12 +451,6 @@ std::string stale_dependent_to_refresh(knowledge_store::KnowledgeStore& store,
 
 } // namespace
 
-const std::vector<std::string>& supported_source_extensions() {
-    static const std::vector<std::string> supported = {
-        ".c", ".cpp", ".cc", ".cxx", ".h", ".hpp", ".cu", ".cuh", ".py"};
-    return supported;
-}
-
 std::string coverage_name(IndexCoverage coverage) {
     switch (coverage) {
         case IndexCoverage::not_indexed: return "not_indexed";
@@ -758,15 +754,20 @@ UpdateReport index_snapshot(knowledge_store::KnowledgeStore& store, const std::s
     // index, self-heal on read, full scan) can skip it.
     UpdateReport report;
 
-    // Language gate before touching the content: a file type the index cannot
-    // handle is skipped without parsing or writing anything.
+    // Language gate before touching the content: a file no parser owns is
+    // skipped without parsing or writing anything (PAR-01). The gate is on
+    // 'unknown', not on 'no tree-sitter grammar': a declared fallback language
+    // (parser::regex_source_extensions) passes here and is parsed by the regex
+    // path — which is the whole point. Previously this gate, together with the
+    // walk's own extension list, skipped exactly the files the fallback could
+    // handle, making the fallback unreachable from this flow.
     std::string ext = path_utils::get_extension(file_path);
     std::string language = parser::get_language_from_extension(ext);
 
     if (language == "unknown") {
         PERF_COUNTER("indexer.index_snapshot.skipped_unknown");
         report.skipped_language = true;
-        return report; // Skip unknown file types
+        return report; // No parser owns this file type
     }
 
     // Hash the snapshot (identical to hashing the file: same byte sequence).
@@ -1070,9 +1071,13 @@ UpdateReport index_snapshot(knowledge_store::KnowledgeStore& store, const std::s
             }
         }
         if (drop_edge) continue;
+        // PAR-01: a file whose language is the declared regex fallback names
+        // what it depends on with an import-style verb (its patterns match
+        // import/require//use/from), never the C-family 'include'.
+        const bool import_style = (language == "python" || language == "regex");
         tx.exec(
             "INSERT INTO dependencies (repo_id, source_path, target_path, dep_type, dep_direction) VALUES (?, ?, ?, ?, ?)",
-            repo_id, file_path, resolved, (language == "python") ? "import" : "include", "out"
+            repo_id, file_path, resolved, import_style ? "import" : "include", "out"
         );
     }
 

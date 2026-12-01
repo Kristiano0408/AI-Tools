@@ -231,12 +231,16 @@ parser::parse_file(path, language[, content])      [overload snapshot, IDX-03]
 │   + extract_imports(root)                                          ⟲
 │       ├── import_statement → dotted_name/aliased_import → dependencies
 │       └── import_from_statement → module_name (relative ".utils" → "utils")
-└── linguaggio sconosciuto → fallback regex (sul content passato)
+└── linguaggio "regex" (estensioni dichiarate in parser::regex_source_extensions: js|jsx|ts|tsx|java|go|rb|rs)
+    → fallback regex (sul content passato)
     ├── parser::detail::fill_basic_metadata
+    ├── (is_binary → return: nessun simbolo inventato su byte non testo)
     ├── parser::detail::regex_extract_symbols(content)              [foglia regex]
     │   └── pattern: class|struct|interface|enum / function|def|func|fn
     └── parser::detail::regex_extract_dependencies(content)         [foglia regex]
-        └── pattern: import|include|require|use|from
+        └── pattern: import|include|require|use/from
+── (un estensione assente da entrambi gli elenchi → "unknown": nessun parser possiede il file,
+    l'indexer lo salta PRIMA della lettura; il fallback non è un catch-all — PAR-01)
 ```
 
 ---

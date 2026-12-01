@@ -166,16 +166,21 @@ indexing_state
 
 **Language Support** (priority order):
 
-| Priority | Languages | Parser |
-|----------|-----------|--------|
-| 1 | C, C++, CUDA | tree-sitter-c, tree-sitter-cpp, tree-sitter-cuda |
-| 2 | Python | tree-sitter-python (Python AST fallback) |
-| 3 | Other | Regex-based fallback |
+| Priority | Languages | Extensions | Parser |
+|----------|-----------|-----------|--------|
+| 1 | C, C++, CUDA | `.c` `.cpp` `.cc` `.cxx` `.c++` `.h` `.hpp` `.hxx` `.hh` `.h++` `.cu` `.cuh` | tree-sitter-c, tree-sitter-cpp, tree-sitter-cuda |
+| 2 | Python | `.py` | tree-sitter-python |
+| 3 | JS/TS, Java, Go, Ruby, Rust | `.js` `.jsx` `.ts` `.tsx` `.java` `.go` `.rb` `.rs` | regex fallback (declared list) |
+| — | anything else | — | **not indexed** (`skipped_language`) |
+
+Which files the index owns is decided by **one** vocabulary: `parser::get_language_from_extension()` (exposed as `tree_sitter_source_extensions()` ∪ `regex_source_extensions()` = `supported_source_extensions()`). The parser dispatch, the repository walk, the coverage counts and the indexer's language gate all ask that one table, so they cannot disagree about the same file. Priority 3 is a **declared** list, not a catch-all: a language reaches the regex fallback only by being listed there. The last row is not "a source language we do not support" but "a file this index does not own": documentation, data, binaries, or a source language absent from the declared list. A binary snapshot never produces symbols, at any priority.
 
 **Parsing Strategy**:
 - Tree-sitter AST traversal for C/C++/CUDA: extracts classes, methods, structs, namespaces, enums, macros, CUDA kernels, host/device functions
-- Python AST module for Python files: extracts classes, functions, imports, decorators
-- Regex fallback for unsupported languages: extracts basic patterns (class, function, import declarations)
+- Tree-sitter AST traversal for Python: extracts classes, functions, imports, decorators
+- Regex fallback for the declared Priority-3 languages: basic structural patterns only (class/function/struct/interface/enum and function/def/func/fn declarations; import/include/require/use/from dependencies), line-level
+- **Parsing failures are isolated**: A failure in one file never prevents indexing of other files
+- **Partial compilation tolerance**: Static analysis works even when the repository does not compile
 - **Parsing failures are isolated**: A failure in one file never prevents indexing of other files
 - **Partial compilation tolerance**: Static analysis works even when the repository does not compile
 
@@ -300,9 +305,9 @@ Line statistics (code/comment/blank) plus symbol-type counts from the index.
 Triggered on first use of a new repository or when no indexing state exists.
 
 1. Walk the repository tree (respecting `.gitignore` and common exclusions)
-2. Classify each file: language, file type, binary vs text
+2. Classify each file: language, file type, binary vs text — only files whose extension the index owns are walked (see Language Support above); a file no parser owns is never even read
 3. Compute content hash for each file
-4. Parse source files with tree-sitter (or Python AST, or regex fallback)
+4. Parse source files with tree-sitter, or the regex fallback for the declared Priority-3 languages
 5. Extract symbols and dependency edges
 6. Store all results in the knowledge store
 7. Record indexing state
@@ -355,17 +360,20 @@ Until reconciliation runs, a repository whose tracked files no longer match disk
   - Templates (with template parameters)
   - Include relationships (`#include`)
   - Forward declarations vs definitions
-- **Graceful fallback**: If tree-sitter parsing fails, fall back to regex-based extraction
+- **Failure handling**: a tree-sitter parse failure (or ABI mismatch) yields base metadata only (path, size, line count, binary flag) — no regex re-extraction and no semantic claims
 
 ### Python (Priority 2)
-- **Parser**: Python `ast` module (built-in)
-- **Extracts**: classes, functions, imports, decorators, type annotations
-- **No external dependency**: Uses Python's standard library
+- **Parser**: tree-sitter-python (`tree_sitter_python` grammar)
+- **Extracts**: classes, functions (incl. `async def`), imports, decorators, module-level assignments
+- **No external dependency**: no Python interpreter required
 
-### Other Languages (Priority 3)
-- **Parser**: Regex-based fallback
-- **Extracts**: basic patterns (class, function, import declarations)
-- **Limitation**: No semantic understanding, but provides structural metadata
+### Declared Fallback Languages (Priority 3)
+- **Parser**: regex fallback (declared extensions: `.js .jsx .ts .tsx .java .go .rb .rs`)
+- **Extracts**: basic structural patterns (class/function/struct/interface/enum and function/def/func/fn declarations; import/include/require/use/from dependencies), line-level
+- **Limitation**: no semantic understanding, but provides structural metadata; binary snapshots yield no symbols
+
+### Not indexed
+- Any other extension maps to `unknown`: `index_file()`/`index_snapshot()` skip it **before reading**, the full scan's walk never counts it, `index` reports `skipped_language`, and per-symbol tools answer `file_not_indexable`. Its text remains readable through `file_content`/resources.
 
 ---
 

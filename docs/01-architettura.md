@@ -86,11 +86,12 @@ Wrapper sottile su sqlite3: `open()` crea lo schema (6 tabelle, vedi [04-data-mo
 `compute_file_hash()` legge il file in blocchi da 4096 byte e aggiorna l'hash **anche sull'ultimo blocco parziale** (bug storico corretto: `read()` restituisce false sull'ultimo read corto, ma `gcount()` conta i byte letti). `compute_string_hash()` per l'identità dei repository e per l'hash dello snapshot di indicizzazione (IDX-03: le due funzioni producono lo stesso hash sulla stessa sequenza di byte).
 
 #### parser.cpp + parser/* — parsing
-`get_language_from_extension()` mappa le estensioni ai linguaggi. `parse_file()` (overload con byte-snapshot, IDX-03: il parser consuma il buffer del chiamante senza riaprire il file; la variante da-disco legge una volta e delega) dispatcha:
+`get_language_from_extension()` è il **vocabolario unico** estensione→linguaggio (PAR-01): viene interrogato dal dispatch di `parse_file()`, dal walk `indexer::scan_indexable_files()`, dai conteggi di copertura e dal gate di `index_snapshot()`/`index_file()` — non esistono più due elenchi di estensioni che possano divergere (era quella divergenza a rendere il fallback regex irraggiungibile dal flusso ordinario). `parse_file()` (overload con byte-snapshot, IDX-03: il parser consuma il buffer del chiamante senza riaprire il file; la variante da-disco legge una volta e delega) dispatcha:
 - `c`/`cpp` → `parse_cpp()` (tree-sitter-c o tree-sitter-cpp a seconda dell'estensione)
 - `cuda` → `parse_cuda()` (grammar cpp + riconoscimento qualificatori `__global__`/`__device__`/`__host__`/`__shared__`)
 - `python` → `parse_python()` (tree-sitter-python)
-- altro → **fallback regex** (`regex_extract_symbols` / `regex_extract_dependencies`): pattern basilari per class/function/import, nessun understanding semantico.
+- `regex` (estensioni **dichiarate** in `regex_source_extensions()`: `.js .jsx .ts .tsx .java .go .rb .rs`) → **fallback regex** (`regex_extract_symbols` / `regex_extract_dependencies`): pattern basilari per class/function/import, nessun understanding semantico; snapshot binario → nessun simbolo
+- `unknown` (qualsiasi altra estensione) → nessun parser possiede il file: resta fuori dall'indice (l'indexer lo salta **prima** di leggere da disco)
 
 Ogni parser tree-sitter visita l'AST e produce `FileMetadata`:
 - **simboli**: namespace, class, struct, union, enum, function, typedef, variable, kernel, decorator — con `signature`, `start_line`/`end_line`, `scope` (es. `app::Widget`), `is_declaration` vs `is_definition`

@@ -47,8 +47,42 @@ FileMetadata parse_file(const std::string& file_path, const std::string& languag
 FileMetadata parse_file(const std::string& file_path, const std::string& language,
                         const std::string& content);
 
-// Get language from file extension
+// ---------------------------------------------------------------------------
+// PAR-01: which files the index owns, declared once.
+//
+// get_language_from_extension() is the single extension -> language vocabulary:
+// the parser's dispatch and the indexer's walk (scan_indexable_files,
+// repo_coverage) and its language gate (index_snapshot/index_file) all ask the
+// same question, so they cannot hold two lists that drift apart. That drift is
+// what PAR-01 reported: the regex fallback below existed but was unreachable in
+// the ordinary indexing flow, because the indexer's own extension list excluded
+// every file the fallback could handle.
+//
+// Three levels, deliberately separated:
+//   * a tree-sitter language ("c" | "cpp" | "cuda" | "python") — a real parser;
+//   * "regex" — a DECLARED source extension with no grammar compiled in, parsed
+//     by the regex fallback below (structural patterns, no semantic claim);
+//   * "unknown" — no parser owns this file. It stays outside the index.
+// "unknown" is therefore not "a source language we do not support", it is
+// "a file this index does not own": documentation, data, binaries, and any
+// source language absent from regex_source_extensions().
+// ---------------------------------------------------------------------------
+
+// Get language from file extension (extension without dot):
+// "c" | "cpp" | "cuda" | "python" | "regex" | "unknown".
 std::string get_language_from_extension(const std::string& extension);
+
+// Extensions handled by a tree-sitter grammar, as ".ext" spellings.
+const std::vector<std::string>& tree_sitter_source_extensions();
+
+// Extensions handled by the regex fallback, as ".ext" spellings. This list is
+// the policy boundary of the fallback: a language becomes indexable here and
+// nowhere else. Extraction here is pattern-based only.
+const std::vector<std::string>& regex_source_extensions();
+
+// Every extension the index owns: tree-sitter ∪ regex. A file is indexable
+// exactly when its extension is in this list.
+const std::vector<std::string>& supported_source_extensions();
 
 // Shared helpers used by the tree-sitter language parsers
 namespace detail {

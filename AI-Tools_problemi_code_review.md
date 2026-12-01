@@ -39,11 +39,10 @@ individuati, organizzandoli per priorità.
 | MCP-01 | Risolto                             | Tool API           | Alcuni parametri dichiarati nello schema non vengono applicati |
 | MCP-02 | Risolto                             | Tool API           | La descrizione di alcune ricerche non corrisponde al comportamento effettivo |
 | MCP-03 | Risolto                               | Context efficiency | `file_content` restituisce il file intero se non vengono specificati intervalli |
-| PAR-01 | Media                               | Parser             | Il fallback regex per linguaggi non riconosciuti non risulta raggiungibile nel flusso ordinario |
+| PAR-01 | Risolto                             | Parser             | Il fallback regex per linguaggi non riconosciuti non risulta raggiungibile nel flusso ordinario |
 | PAR-02 | Media                               | Call graph         | Le chiamate sono risolte principalmente per nome e possono essere ambigue |
 | PAR-03 | Media                               | Call graph         | La ricerca SQL con `LIKE` può produrre corrispondenze imprecise |
 | FS-01  | Media                               | Filesystem         | La scansione incrementale continua a dover attraversare e verificare i file |
-| FS-02  | Media                               | Filesystem         | Le esclusioni delle directory non equivalgono a una gestione completa di `.gitignore` |
 | FS-02  | Media                               | Filesystem         | Le esclusioni delle directory non equivalgono a una gestione completa di `.gitignore` |
 | SEC-01 | Risolto (isolamento OS escluso)   | Sicurezza          | `execute` ora bounded (limiti, timeout, cap output) ma resta non sandbox |
 | SEC-02 | Risolto                             | Sicurezza          | Interpretazione dell'exit status: terminazione classificata esplicitamente |
@@ -817,14 +816,45 @@ in tutti i tool per-simbolo (`symbol_summary`, `file_content outline`, `symbol_s
 
 **Priorità: Media**
 
-### Comportamento osservato
+> **Risolto (2026-12-01).** La causa del rilievo era una doppia definizione di
+> "estensione indexabile": `parser::get_language_from_extension()` e un elenco
+> `supported_source_extensions()` tenuto in `indexer.cpp`, usati separatamente
+> dal dispatch del parser e dal walk/dai gate dell'indicizzatore. L'elenco
+> dell'indexer escludeva ogni estensione che il parser riportava a `unknown`,
+> incluso ogni file che il ramo `default` di `parse_file()` sapeva già estrarre
+> col fallback regex: il fallback esisteva ed era esercitato solo dalla chiamata
+> diretta di `parse_file` nei test.
+>
+> Correzione (approccio ibrido, come suggerito): il vocabolario estensione→linguaggio
+> è ora **unico** in `parser::get_language_from_extension`, con tre livelli distinti:
+> (1) grammar tree-sitter (`c|cpp|cuda|python`); (2) `regex` — livello dichiarato in
+> `parser::regex_source_extensions()` (`.js .jsx .ts .tsx .java .go .rb .rs`), gli
+> unici linguaggi che raggiungono il fallback regex; (3) `unknown` — nessun parser
+> possiede il file (testo, dati, binari, linguaggio sorgente fuori lista), escluso
+> dall'indice con `skipped_language` prima ancora della lettura da disco.
+> `indexer::indexable_extension()` delega ora a quella tabella e l'elenco duplicato
+> è stato rimosso; i gate di `index_snapshot()`/`index_file()` scattano su `unknown`,
+> non più su "nessuna grammar". `fill_basic_metadata` deriva `file_type` (source/header/
+> cuda/other) dalla stessa tabella; il fallback regex non estrae simboli su snapshot
+> binari (coerente con i rami tree-sitter); le dipendenze regex sono registrate con
+> `dep_type = 'import'`. Documentazione README/docs allineata al comportamento reale
+> (inclusa la correzione della frase "Graceful fallback se tree-sitter fallisce →
+> regex", che non corrisponde al comportamento: un fallimento tree-sitter produce solo
+> metadati base, senza ri-estrazione regex — scelta di mantenere il comportamento e
+> correggere la doc, non l'inverso). Coperto da nuove regressioni in
+> `tests/test_parsers.cpp` (vocabolario, estrazione, end-to-end `index_file`) e
+> `tests/test_store.cpp` (walk `index_repository` + `repo_coverage` + gate single-file
+> su un repo con `.js`/`.go`/`.ts` e `.md`/`.json`, incluso il refresh di un file
+> fallback aggiunto fuori dal server). Suite completa verde.
+
+### Comportamento osservato (prima del fix)
 
 Il README descrive un fallback regex per altri linguaggi. Tuttavia, il
 riconoscimento dell'estensione restituisce `unknown` per i linguaggi non
 supportati e il flusso ordinario di `index_file()` può interrompersi
 prima di raggiungere il fallback.
 
-### Conseguenza
+### Conseguenza (prima del fix)
 
 La copertura effettiva dei linguaggi può essere inferiore a quella
 suggerita dalla documentazione.

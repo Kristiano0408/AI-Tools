@@ -272,7 +272,71 @@ void launch(float* d, int n) {
 
     std::string other = write_fixture(tmp, "notes.txt", "just some text\n");
     parser::FileMetadata mdt = parser::parse_file(other, "unknown");
-    check(mdt.file_type == "other", "unsupported language returns basic metadata");
+    check(mdt.file_type == "other", "unowned file type returns basic metadata");
+    check(mdt.symbols.empty(), "unowned file type extracts no symbols");
+
+    // ---- PAR-01: the regex fallback is a DECLARED level, not a catch-all ----
+    // parser::regex_source_extensions() is the only way a language reaches the
+    // fallback; anything else is 'unknown' and stays outside the index. Before
+    // this fix the fallback existed in parse_file but the indexer's own
+    // extension list excluded every file it could handle, so it never ran.
+    std::cout << "[regex fallback (PAR-01): extension vocabulary]\n";
+    static const char* kDeclared[] = {"js", "jsx", "ts", "tsx", "java", "go", "rb", "rs"};
+    for (const char* ext : kDeclared) {
+        check(parser::get_language_from_extension(ext) == "regex",
+              std::string("declared fallback extension .") + ext + " maps to regex");
+    }
+    static const char* kUnowned[] = {"txt", "md", "json", "csv", "yaml", "bin", "unknownext", ""};
+    for (const char* ext : kUnowned) {
+        check(parser::get_language_from_extension(ext) == "unknown",
+              std::string("undeclared extension .") + ext + " stays unknown");
+    }
+    {
+        // The vocabulary really is one union, and every entry of it is indexable:
+        // the walk and the language gate ask the same table (no second list).
+        const auto& all = parser::supported_source_extensions();
+        bool union_ok = !all.empty(), has_fallback = false, has_grammar = false;
+        for (const auto& e : all) {
+            if (parser::get_language_from_extension(e.substr(1)) == "unknown") union_ok = false;
+            if (e == ".js") has_fallback = true;
+            if (e == ".cpp") has_grammar = true;
+        }
+        check(union_ok && has_fallback && has_grammar,
+              "supported extensions are the union of grammar languages and declared fallbacks");
+        check(parser::tree_sitter_source_extensions().size() + parser::regex_source_extensions().size()
+                  == all.size(),
+              "supported extensions are exactly grammar level plus fallback level, no duplicates");
+    }
+
+    std::cout << "[regex fallback (PAR-01): extraction]\n";
+    const std::string js_src =
+        "import config from './config'\n"
+        "\n"
+        "class Widget {\n"
+        "  greet(name) { return name }\n"
+        "}\n"
+        "\n"
+        "function topFn() { return 1 }\n";
+    std::string js = write_fixture(tmp, "widget.js", js_src);
+    parser::FileMetadata mdjs = parser::parse_file(js, parser::get_language_from_extension("js"), js_src);
+    check(mdjs.language == "regex", "a declared fallback file is parsed as language 'regex'");
+    check(mdjs.file_type == "source", "a declared fallback file is a source file, not 'other'");
+    check(!mdjs.is_binary, "a fallback source file is not binary");
+    check(has_symbol(mdjs, "Widget", "class"), "fallback finds class Widget");
+    check(has_symbol(mdjs, "topFn", "function"), "fallback finds function topFn");
+    check(has_dep(mdjs, "config"), "fallback finds an import dependency");
+
+    // A binary snapshot yields no invented symbols, exactly as in the grammar
+    // branches: pattern noise over non-text bytes would otherwise travel into
+    // searches and the graph as if it were declarations.
+    {
+        const std::string bin_src = std::string("function fake() {\n") + std::string("\x00\x01\x02", 3) + "}\n";
+        std::string bin = write_fixture(tmp, "payload.js", bin_src);
+        parser::FileMetadata mdbin = parser::parse_file(bin, "regex", bin_src);
+        check(mdbin.is_binary, "NUL byte detected in a fallback file");
+        check(mdbin.symbols.empty(), "binary fallback file yields no invented symbols");
+        check(mdbin.dependencies.empty(), "binary fallback file yields no invented dependencies");
+    }
 
     // ---- End-to-end: indexer -> knowledge store -> queries ----
     std::cout << "[indexer end-to-end]\n";
@@ -283,6 +347,30 @@ void launch(float* d, int n) {
 
         indexer::index_file(store, cpp, "repo-1");
         indexer::index_file(store, py, "repo-1");
+
+        // PAR-01: the fallback is reachable through the ORDINARY indexing flow,
+        // not only through a direct parse_file call — index_file no longer skips
+        // a language the parser can actually handle.
+        indexer::UpdateReport js_report = indexer::index_file(store, js, "repo-1");
+        check(js_report.indexed && !js_report.skipped_language,
+              "index_file indexes a declared fallback file instead of skipping it");
+        bool js_sym_found = false;
+        for (const auto& s : symbol_index::get_file_symbols(store, "repo-1", js))
+            if (s.find("topFn") != std::string::npos) js_sym_found = true;
+        check(js_sym_found, "fallback symbol is queryable after indexing through index_file");
+        auto js_row = store.query("SELECT language, file_type FROM files WHERE path = ?", js);
+        check(!js_row.empty() && js_row[0][0] == "regex" && js_row[0][1] == "source",
+              "the stored language/file_type of a fallback file describes the fallback level");
+        auto js_edge = store.query("SELECT dep_type FROM dependencies WHERE source_path = ? LIMIT 1", js);
+        check(!js_edge.empty() && js_edge[0][0] == "import",
+              "fallback dependencies are recorded as imports, not includes");
+
+        // An unowned extension is still skipped, and skipping writes no record.
+        indexer::UpdateReport txt_report = indexer::index_file(store, other, "repo-1");
+        check(!txt_report.indexed && txt_report.skipped_language,
+              "an unowned file type is still skipped by the language gate");
+        check(store.query("SELECT 1 FROM files WHERE path = ?", other).empty(),
+              "a skipped unowned file stores no record");
 
         check(!indexer::needs_indexing(store, cpp, "repo-1"), "indexed file not stale");
 

@@ -35,9 +35,12 @@ struct Coverage {
 
 std::string coverage_name(IndexCoverage coverage);
 
-// Extensions considered indexable, shared by the full scan and the coverage
-// measurement so both count the same set of files.
-const std::vector<std::string>& supported_source_extensions();
+// PAR-01: which extensions the index owns is no longer a list kept here.
+// parser::get_language_from_extension() is the single vocabulary, and
+// scan_indexable_files() and repo_coverage() both ask it — so the walk, the
+// coverage numbers and the language gate in index_snapshot()/index_file()
+// cannot disagree about the same file. That disagreement is exactly what made
+// the parser's regex fallback unreachable in the ordinary indexing flow.
 
 // Bounded walk of the indexable source files under root_path. When limit > 0
 // the walk stops as soon as limit is exceeded (files then hold limit + 1

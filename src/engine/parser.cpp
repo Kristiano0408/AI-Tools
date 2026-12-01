@@ -29,12 +29,25 @@ FileMetadata parse_file(const std::string& file_path, const std::string& languag
         return parse_python(file_path, content);
     }
 
-    // Unsupported language: regex-based fallback (priority 3) — basic structural
-    // patterns only, no semantic understanding.
+    // Declared fallback languages (PAR-01): regex-based structural extraction,
+    // basic patterns only, no semantic understanding. Reached only through the
+    // extension table, which is what makes it reachable from the ordinary
+    // indexing flow: previously the indexer held its own extension list and
+    // excluded every language this branch could handle, so this code never ran
+    // outside the tests.
     PERF_COUNTER("parser.regex_fallback");
     FileMetadata metadata;
     detail::fill_basic_metadata(metadata, file_path, content);
     metadata.language = language;
+    // Pattern extraction over bytes that are not text produces noise, not
+    // knowledge, and a binary file's invented "symbols" would then travel into
+    // searches and the dependency graph as if they were declarations. The
+    // tree-sitter branches already return before symbol extraction on a binary
+    // snapshot; the fallback is held to the same bar.
+    if (metadata.is_binary) {
+        PERF_COUNTER("parser.regex_fallback.binary_no_symbols");
+        return metadata;
+    }
     metadata.symbols = detail::regex_extract_symbols(content);
     metadata.dependencies = detail::regex_extract_dependencies(content);
     return metadata;
@@ -53,12 +66,65 @@ FileMetadata parse_file(const std::string& file_path, const std::string& languag
     return parse_file(file_path, language, content);
 }
 
+// PAR-01: one canonical extension -> language table, declared once here. Every
+// "is this file indexable?" question in the codebase answers through this
+// function, so the parser's dispatch and the indexer's walk can no longer hold
+// separate lists of extensions and drift apart (that drift was PAR-01: the regex
+// fallback below was unreachable in the ordinary flow because the indexer's own
+// list excluded every extension this function reported as unknown).
+//
+// Two distinct levels, deliberately separated:
+//   * tree-sitter grammars — the real parsers (c/cpp, cuda, python).
+//   * regex fallback — DECLARED source extensions with no grammar compiled in.
+//     A language only ever reaches the regex fallback through this declaration;
+//     an extension absent here is `unknown` and stays outside the index.
+// `unknown` is therefore not "an unsupported source language", it is "a file
+// this index does not own" (documentation text, data, binaries, ...).
+//
+// The regex list is a policy choice, not a capability claim: extraction is
+// pattern-based and makes no semantic claim (PAR-02/PAR-03 discipline applies
+// to whatever it produces). Extensions are lower-case, as get_extension yields.
+const std::vector<std::string>& tree_sitter_source_extensions() {
+    static const std::vector<std::string> extensions = {
+        ".c", ".cpp", ".cc", ".cxx", ".c++",
+        ".h", ".hpp", ".hxx", ".hh", ".h++",
+        ".cu", ".cuh",
+        ".py"};
+    return extensions;
+}
+
+const std::vector<std::string>& regex_source_extensions() {
+    static const std::vector<std::string> extensions = {
+        ".js", ".jsx", ".ts", ".tsx",
+        ".java", ".go", ".rb", ".rs"};
+    return extensions;
+}
+
+const std::vector<std::string>& supported_source_extensions() {
+    // Built once from the two lists above, so no second list of indexable
+    // extensions exists anywhere else (the single definition PAR-01 asks for).
+    static const std::vector<std::string> supported = [] {
+        std::vector<std::string> all = tree_sitter_source_extensions();
+        const auto& regex = regex_source_extensions();
+        all.insert(all.end(), regex.begin(), regex.end());
+        return all;
+    }();
+    return supported;
+}
+
+// Extension -> "c"|"cpp"|"cuda"|"python"|"regex"|"unknown". `regex` is the
+// declared fallback level; the grammar a `regex` file gets parsed with is
+// detail::regex_extract_*, never tree-sitter.
 std::string get_language_from_extension(const std::string& extension) {
     if (extension == "c") return "c";
     if (extension == "cpp" || extension == "cc" || extension == "cxx" || extension == "c++" ||
-        extension == "h" || extension == "hpp" || extension == "hxx") return "cpp";
+        extension == "h" || extension == "hpp" || extension == "hxx" || extension == "hh" ||
+        extension == "h++") return "cpp";
     if (extension == "cu" || extension == "cuh") return "cuda";
     if (extension == "py") return "python";
+    for (const std::string& declared : regex_source_extensions()) {
+        if (extension == declared.substr(1)) return "regex";
+    }
     return "unknown";
 }
 
@@ -99,13 +165,18 @@ void fill_basic_metadata(FileMetadata& metadata, const std::string& file_path, c
         metadata.line_count++;
     }
 
-    // File type from extension
+    // File type from extension, through the same extension -> language table
+    // that decides indexability (PAR-01): a file the index owns is a source or a
+    // header, and a DECLARED fallback language is a source file. Only a file no
+    // parser owns is 'other'.
     std::string ext = file_path.substr(file_path.rfind('.') + 1);
-    if (ext == "h" || ext == "hpp" || ext == "hxx" || ext == "h++" || ext == "hh") {
+    const std::string language = get_language_from_extension(ext);
+    if (language == "cpp" &&
+        (ext == "h" || ext == "hpp" || ext == "hxx" || ext == "hh" || ext == "h++")) {
         metadata.file_type = "header";
-    } else if (ext == "cu" || ext == "cuh") {
+    } else if (language == "cuda") {
         metadata.file_type = "cuda";
-    } else if (ext == "c" || ext == "cpp" || ext == "cc" || ext == "cxx" || ext == "c++" || ext == "py") {
+    } else if (language != "unknown") {
         metadata.file_type = "source";
     } else {
         metadata.file_type = "other";

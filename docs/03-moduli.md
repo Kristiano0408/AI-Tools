@@ -189,12 +189,19 @@ SHA-256 della stringa. Usata per l'identità dei repository.
 
 ### `FileMetadata parse_file(path, language[, content])` *(IDX-03)*
 Overload con byte-snapshot: `parse_file(path, language, content)` non riapre il file — parser e hash del chiamante descrivono quindi **la stessa versione**. La variante a 2 argomenti legge il file una volta (`detail::read_file_content`; fallito → metadati minimali, nessun crash) e delega all'overload con contenuto.
-Dispatch: `c|cpp`→`parse_cpp(path, content)`, `cuda`→`parse_cuda(path, content)`, `python`→`parse_python(path, content)` (anch'essi con overload content e wrapper da-disco); altrimenti percorso fallback:
+Dispatch: `c|cpp`→`parse_cpp(path, content)`, `cuda`→`parse_cuda(path, content)`, `python`→`parse_python(path, content)` (anch'essi con overload content e wrapper da-disco); per un linguaggio **dichiarato** nel fallback (`language == "regex"`, PAR-01) percorso fallback:
 1. `detail::fill_basic_metadata`.
-2. `detail::regex_extract_symbols` + `regex_extract_dependencies` (pattern basilari, priorità 3).
+2. snapshot binario → `return` (nessun simbolo inventato, come nei rami tree-sitter).
+3. `detail::regex_extract_symbols` + `regex_extract_dependencies` (pattern basilari, priorità 3).
 
-### `std::string get_language_from_extension(ext)`
-`c`→c; `cpp|cc|cxx|c++|h|hpp|hxx`→cpp; `cu|cuh`→cuda; `py`→python; altro→`unknown`.
+### `std::string get_language_from_extension(ext)` *(PAR-01: vocabolario unico)*
+Unica fonte della domanda "questo file appartiene all'indice?", interrogata dal dispatch del parser, dal walk `indexer::scan_indexable_files()`, dai conteggi di copertura e dal gate di `index_snapshot()`/`index_file()`: non esistono più due elenchi di estensioni che possano divergere (era quella divergenza a rendere il fallback regex irraggiungibile dal flusso ordinario). Tre livelli distinti:
+- grammatica tree-sitter: `c`→c; `cpp|cc|cxx|c++|h|hpp|hxx|hh|h++`→cpp; `cu|cuh`→cuda; `py`→python;
+- fallback regex dichiarato: `js|jsx|ts|tsx|java|go|rb|rs`→`regex` (estrazioni pattern-based, nessun claim semantico);
+- `altro`→`unknown`: nessun parser possiede il file → resta fuori dall'indice (non "linguaggio sorgente non supportato", ma "file che questo indice non possiede": testo, dati, binari).
+
+### `parser::tree_sitter_source_extensions()` / `parser::regex_source_extensions()` / `parser::supported_source_extensions()`
+Estensioni in forma `".ext"`. `supported_source_extensions()` è l'unione delle due liste, costruita a partire da esse: un file è indexable esattamente quando la sua estensione è in quell'elenco. Aggiungere un linguaggio al fallback significa aggiungere la sua estensione a `regex_source_extensions()` e a nessun altro posto.
 
 ### `parser::detail::read_file_content(path, content)`
 Lettura binaria completa del file. `false` se non apribile.
@@ -202,7 +209,7 @@ Lettura binaria completa del file. `false` se non apribile.
 ### `parser::detail::fill_basic_metadata(md, path, content)`
 - `is_binary`: presenza di `\0` nei primi 8192 byte.
 - `line_count`: numero di `\n` (+1 se il file non termina con newline).
-- `file_type`: `header` (h/hpp/hxx/h++/hh), `cuda` (cu/cuh), `source` (c/cpp/cc/cxx/c++/py), altrimenti `other`.
+- `file_type`: derivato dalla stessa tabella estensione→linguaggio (PAR-01): `header` (estensione cpp e spelling header: h/hpp/hxx/h++/hh), `cuda` (cu/cuh), `source` (qualsiasi linguaggio posseduto, incluso il livello fallback), altrimenti `other`.
 - `size_bytes` = dimensione contenuto.
 
 ### `parser::detail::regex_extract_symbols(content)`
@@ -320,7 +327,7 @@ Limitato al `repo_id` corrente; in caso di rollback i record restano live e `rep
 ### `FullScanResult index_repository(store, repo_id)`
 Restituisce: `ok`, `error`, `files_total`, `files_refreshed`, `files_verified` (file invariati verificati per hash e ri-stampati), `files_reconciled` (tombstone scritti), `dependents_invalidated` (dipendenti marcati stale dalla propagazione dei file cambiati o cancellati), `dependents_refreshed` e `stabilization_passes` (DEP-03). Se una scrittura fallisce, la scansione si ferma, registra `indexing_state.status='failed'` e `last_error`, e non certifica la copertura completa.
 1. `SELECT root_path FROM repositories WHERE repo_id=?` (locale al DB del repo).
-2. `scan_indexable_files(root, -1)`: walk ricorsivo illimitato, `skip_permission_denied`, solo estensioni supportate (`supported_source_extensions()`), skip path contenenti `/build/`, `/.git/`, `/node_modules/`, `/third_party/`. Errore walk → `status='failed'` + snapshot di copertura azzerato (`fail()`).
+2. `scan_indexable_files(root, -1)`: walk ricorsivo illimitato, `skip_permission_denied`, solo estensioni possedute dall'indice (`indexable_extension()` delegation a `parser::get_language_from_extension() != "unknown"` — PAR-01: nessuna lista duplicata nell'indexer), skip path contenenti `/build/`, `/.git/`, `/node_modules/`, `/third_party/`. Errore walk → `status='failed'` + snapshot di copertura azzerato (`fail()`).
 3. `disappeared_files` calcolato **prima** del loop incrementale.
 4. Se l'insieme non e' vuoto: `mark_dependents_of_deleted` (invalidazione) e poi `reconcile_deleted_files` (tombstone transazionale).
 5. Per ogni file su disco: `needs_indexing(..., &disk_hash)` → se invariato, aggiornare `content_verified_at` sul record senza ri-parsare (0 letture); altrimenti **una sola** `read_file_content` e `index_snapshot` (budget: 1 lettura per file cambiato, 0 per file invariato — IDX-03). Se l'hash del buffer letto ≠ `disk_hash` il file e' cambiato tra confronto e lettura: **retry bounded di una sola rilettura**; in ogni caso hash e simboli indicizzati derivano dallo stesso snapshot. Lettura fallita → skip (la riconciliazione del punto 4 gestisce il tombstone al prossimo scan). Ogni `index_snapshot` che sostituisce la conoscenza propaga ai dipendenti transitivi (DEP-03): i dipendenti marcati stale al punto 4 (e quelli marcati dalla propagazione dei file cambiati) vengono raccolti in `pending_dependents`. I dipendenti marcati stale al punto 4 vengono ri-parsed qui, ora che il tombstone esiste → i loro edge non puntano piu' al path cancellato.

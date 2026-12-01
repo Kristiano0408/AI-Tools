@@ -60,7 +60,7 @@ main()
     │   ├── method == "notifications/initialized" → ""   [nessuna risposta]
     │   ├── method == "ping" → make_result({}, id)
     │   ├── method == "tools/list"
-    │   │   ├── tools::list_tools()       [foglia] ritorna JSON array di 11 tool
+    │   │   ├── tools::list_tools()       [foglia] ritorna JSON array di 12 tool
     │   │   └── make_result({tools: [...]}, id)
     │   ├── method == "tools/call"
     │   │   ├── tools::call_tool(name, arguments)     → vedi §4
@@ -383,7 +383,29 @@ tools::call_tool("code_analysis", args)
 
 ---
 
-## 12. Test: come viene esercitato il grafo
+## 12. Tool `symbol_source` (MCP-03 / MCP-04)
+
+```
+tools::call_tool("symbol_source", args)
+├── tools::resolve_repo(...)                                        → §3
+├── tools::guarded_path(repo, file_path)                            → §4
+├── tools::resolve_read_mode(arguments, {"source","metadata"}, "source", "source") [foglia]
+├── indexer::needs_indexing(store, file_path, repo_id)
+│   └── (se stale/nuovo) indexer::index_file(store, file_path, repo_id) (self-heal DEP-03)
+├── symbol_index::read_symbol_source(store, repo_id, file_path, symbol, symbol_type)
+│   ├── symbol_index::find_symbol_regions(...)                      (match esatto qualified o bare)
+│   ├── symbol_index::inspect_file_index(...)                       (distingue indexable / unindexable / unindexed)
+│   ├── parser::detail::read_file_content(file_path, content)       (UNICA lettura disco)
+│   ├── content_hasher::compute_string_hash(content)                (confronto live_hash == content_hash)
+│   └── file_utils::slice_lines(content, start_line, end_line)      (slice dallo stesso buffer, IDX-03)
+├── tools::output_byte_cap()                                        (cap AI_TOOLS_FILE_CONTENT_MAX_BYTES)
+├── tools::attach_dependents_report(out, refreshed)
+└── tools::tool_result(out)
+```
+
+---
+
+## 13. Test: come viene esercitato il grafo
 
 ```
 tests/test_main.cpp::main()
@@ -399,13 +421,13 @@ tests/test_main.cpp::main()
 │   ├── repository (identità stabile, isolamento repo, registry)
 │   └── cache_manager/indexer (transitive invalidation, stale detection, call edges persistiti)
 └── run_tools_tests()       tests/test_tools.cpp
-    ├── tools::call_tool per tutti gli 11 tool + errori
+    ├── tools::call_tool per tutti i 12 tool + errori
     └── server::handle_request per initialize/tools/list/tools/call/error/notifiche/malformato
 ```
 
 ---
 
-## 13. Matrice compatta "chi chiama chi" (funzioni interne → callee interni)
+## 14. Matrice compatta "chi chiama chi" (funzioni interne → callee interni)
 
 | Caller | Callee |
 |---|---|
@@ -416,6 +438,8 @@ tests/test_main.cpp::main()
 | `tools::resolve_repo` | `repository::lookup_repository`, `repository::get_or_create_repository`, `KnowledgeStore::open` |
 | `tools::guarded_path` | `path_utils::is_within_repository` |
 | `tools::handle_execute` *(SEC-01/02)* | `tools::execute_allowed_by_environment`, `tools::env_number`, `process_runner::run_shell` (nessun `std::system`) |
+| `tools::handle_symbol_source` *(MCP-03/04)* | `tools::resolve_read_mode`, `indexer::needs_indexing`, `indexer::index_file`, `symbol_index::read_symbol_source`, `tools::output_byte_cap`, `tools::attach_dependents_report` |
+| `symbol_index::read_symbol_source` *(MCP-03/04)* | `symbol_index::find_symbol_regions`, `symbol_index::inspect_file_index`, `parser::detail::read_file_content`, `content_hasher::compute_string_hash`, `file_utils::slice_lines` |
 | `process_runner::run_shell` *(SEC-01/02)* | `mkstemp`/`unlink`, `pipe`+`fcntl(FD_CLOEXEC)`, `fork`, `setpgid`, `chdir`, `setrlimit`, `dup2`, `execv`, `waitpid`, `kill(-pgid)`, `process_runner::read_capture`, `process_runner::apply_limit`, `process_runner::child_setup`, `process_runner::signal_name_of` |
 | `indexer::index_file` *(wrapper, IDX-03)* | `path_utils::get_extension`, `parser::get_language_from_extension`, `parser::detail::read_file_content`, `indexer::index_snapshot` |
 | `indexer::index_snapshot` *(DEP-03)* | `path_utils::get_extension`, `parser::get_language_from_extension`, `content_hasher::compute_string_hash`, `KnowledgeStore::query` (gate supersessione), `cache_manager::collect_dependents`, `cache_manager::reap_dependent`, `parser::parse_file(path, lang, content)`, `KnowledgeStore::execute/query` |

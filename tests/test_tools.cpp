@@ -202,25 +202,124 @@ int main() {
               "explicit null optional is omitted without dropping sibling arguments");
     }
 
-    // ---- file_content (inspect) ----
+    // ---- file_content (inspect, with MCP-03 retrieval modes) ----
     {
         bool err;
+        // MCP-03: the default is now the cheap level. A call with no range and no
+        // mode must answer the structural question without paying for the source.
         json r = unwrap(tools::call_tool("file_content", {{"repo_id", repo.repo_id}, {"file_path", "main.cpp"}}), err);
         check(!err, "file_content succeeds");
+        check(r.value("mode", "") == "outline" && r.value("mode_decided_by", "") == "default",
+              "no range and no mode resolves to the cheap 'outline' level");
         check(r.value("language", "") == "cpp", "language reported");
         check(r.contains("content_hash"), "content hash reported");
         check(r.value("index_status", "") == "fresh", "index status fresh");
-        check(r["content"].get<std::string>().find("greet") != std::string::npos, "full content returned");
+        check(!r.contains("content") && r.value("content_omitted", false),
+              "outline returns no file text (the MCP-03 breaking default)");
         check(!r["symbols"].empty(), "symbols returned from index");
+        bool outline_identity = false;
+        for (const auto& sym : r["symbols"]) {
+            if (sym["name"] == "main" && sym.contains("symbol") && sym.contains("qualified_name") &&
+                sym.contains("body_hash") && sym.contains("start_line") && sym.contains("end_line"))
+                outline_identity = true;
+        }
+        check(outline_identity,
+              "outline symbols carry the MCP-04 identity (qualified name + lines + body hash)");
+        check(!r["symbols"].begin()->contains("signature"),
+              "outline does not pay for signature text (mode 'signature' does)");
+        check(r.contains("summary_status"), "outline reports the file summary's state, without its text");
 
-        // ranged read
+        // MCP-03: the whole-file behaviour is still available, only explicitly.
+        json explicit_source = unwrap(tools::call_tool("file_content",
+            {{"repo_id", repo.repo_id}, {"file_path", "main.cpp"}, {"mode", "source"}}), err);
+        check(!err && explicit_source.value("content", "").find("greet") != std::string::npos &&
+                  explicit_source.value("mode_decided_by", "") == "explicit",
+              "mode 'source' without a range still returns the whole file, when asked");
+        check(!explicit_source.value("hint", "").empty(),
+              "an unscoped whole-file read says so and names the cheaper options");
+        json full = unwrap(tools::call_tool("file_content",
+            {{"repo_id", repo.repo_id}, {"file_path", "main.cpp"}, {"mode", "full"}}), err);
+        check(!err && full.value("content", "").find("greet") != std::string::npos &&
+                  !full.value("summary_status", "").empty() && full.contains("symbols"),
+              "mode 'full' is the metadata+symbols+summary+content opt-in");
+
+        // MCP-03: a line range alone implies 'source', so a ranged call written
+        // before modes existed behaves exactly as it used to.
         json ranged = unwrap(tools::call_tool("file_content", {{"repo_id", repo.repo_id}, {"file_path", "main.cpp"}, {"start_line", 5}, {"end_line", 6}}), err);
         check(!err && ranged["content"].get<std::string>().find("greet") != std::string::npos, "line range read works");
         check(ranged.value("returned_lines", 0) == 2, "range returns exactly requested lines");
+        check(ranged.value("mode", "") == "source" && ranged.value("mode_decided_by", "") == "line_range",
+              "a range without mode implies 'source' (back-compat rule, reported)");
+
+        // The other levels: the answer each one exists to give.
+        json metadata = unwrap(tools::call_tool("file_content",
+            {{"repo_id", repo.repo_id}, {"file_path", "main.cpp"}, {"mode", "metadata"}}), err);
+        check(!err && metadata.value("language", "") == "cpp" && !metadata.contains("symbols") &&
+                  !metadata.contains("content"),
+              "mode 'metadata' answers size/hash/status only (cheapest level)");
+        json signatures = unwrap(tools::call_tool("file_content",
+            {{"repo_id", repo.repo_id}, {"file_path", "greeter.cpp"}, {"mode", "signature"}}), err);
+        bool signature_found = false;
+        for (const auto& sym : signatures.value("symbols", json::array()))
+            if (sym.value("name", "") == "greet" && sym.value("signature", "").find("void greet") != std::string::npos)
+                signature_found = true;
+        check(!err && signature_found, "mode 'signature' returns each symbol's declared signature");
+        check(!signatures.contains("content") && signatures.value("content_omitted", false),
+              "mode 'signature' still returns no file body");
 
         // invalid range rejected
         unwrap(tools::call_tool("file_content", {{"repo_id", repo.repo_id}, {"file_path", "main.cpp"}, {"start_line", 5}, {"end_line", 2}}), err);
         check(err, "invalid line range rejected");
+
+        // MCP-03 (step 4): AI_TOOLS_FILE_CONTENT_MAX_BYTES truncation cap
+        setenv("AI_TOOLS_FILE_CONTENT_MAX_BYTES", "40", 1);
+        json capped = unwrap(tools::call_tool("file_content",
+            {{"repo_id", repo.repo_id}, {"file_path", "greeter.cpp"}, {"mode", "source"}}), err);
+        unsetenv("AI_TOOLS_FILE_CONTENT_MAX_BYTES");
+        check(!err && capped.value("content_truncated", false),
+              "oversized file_content response is flagged content_truncated");
+        check(capped.value("content_bytes_returned", 0) == 40 &&
+                  capped.value("content_bytes_total", 0) > 40 &&
+                  capped.value("content", "").size() == 40,
+              "content is capped exactly at configured bound, reporting total bytes");
+        check(capped.value("hint", "").find("start_line=") != std::string::npos &&
+                  capped.value("hint", "").find("AI_TOOLS_FILE_CONTENT_MAX_BYTES") != std::string::npos,
+              "capped hint gives resumable start_line and points to env override");
+
+        // Verify cap disabled with 0
+        setenv("AI_TOOLS_FILE_CONTENT_MAX_BYTES", "0", 1);
+        json uncapped = unwrap(tools::call_tool("file_content",
+            {{"repo_id", repo.repo_id}, {"file_path", "greeter.cpp"}, {"mode", "source"}}), err);
+        unsetenv("AI_TOOLS_FILE_CONTENT_MAX_BYTES");
+        check(!err && !uncapped.value("content_truncated", false) &&
+                  uncapped.value("content", "").size() > 40,
+              "cap <= 0 disables output truncation on file_content");
+
+        // MCP-03 / 11b: symbols pagination on file_content (limit/offset)
+        json paged_syms = unwrap(tools::call_tool("file_content",
+            {{"repo_id", repo.repo_id}, {"file_path", "greeter.cpp"}, {"mode", "outline"},
+             {"limit", 1}, {"offset", 0}}), err);
+        check(!err && paged_syms.value("symbols_truncated", false) &&
+                  paged_syms.value("symbols_returned", 0) == 1 &&
+                  paged_syms.value("symbols_total", 0) >= 2 &&
+                  paged_syms.value("symbols_next_offset", -1) == 1,
+              "file_content symbols honor limit and publish pagination fields (11b)");
+        json paged_syms2 = unwrap(tools::call_tool("file_content",
+            {{"repo_id", repo.repo_id}, {"file_path", "greeter.cpp"}, {"mode", "outline"},
+             {"limit", 1}, {"offset", 1}}), err);
+        check(!err && !paged_syms2["symbols"].empty() &&
+                  paged_syms["symbols"][0]["symbol"] != paged_syms2["symbols"][0]["symbol"],
+              "file_content symbol pages do not overlap");
+
+        // MCP-01 contract for the new argument: an out-of-domain mode is refused
+        // with the levels it may choose from, never silently replaced.
+        bool bad_mode_err = false;
+        json bad_mode = unwrap(tools::call_tool("file_content",
+            {{"repo_id", repo.repo_id}, {"file_path", "main.cpp"}, {"mode", "everything"}}), bad_mode_err);
+        check(bad_mode_err && bad_mode.is_string() &&
+                  bad_mode.get<std::string>().find("outline") != std::string::npos &&
+                  bad_mode.get<std::string>().find("everything") != std::string::npos,
+              "an invalid mode enum is rejected naming the supported levels");
     }
 
     // ---- boundary enforcement ----
@@ -669,13 +768,20 @@ int main() {
               "and reads report the drift against a stored claim instead of serving text");
 
         // file_content must expose that its cached summary is derived knowledge of
-        // a specific version, with its provenance (SUM-04).
+        // a specific version, with its provenance (SUM-04). MCP-03 splits the two:
+        // the cheap default reports the STATE of the claim, and only a mode that
+        // asks for summary text pays for the text itself.
         json w3 = unwrap(tools::call_tool("summary", {{"repo_id", sum_id}, {"file_path", "core.cpp"},
                                                       {"write", "core implementation"},
                                                       {"model_version", "test-model-3"}}), err);
         check(!err && w3.value("stored", false), "file summary stored with provenance through the tool");
-        json fc = unwrap(tools::call_tool("file_content", {{"repo_id", sum_id}, {"file_path", "core.cpp"}}), err);
-        check(!err && fc.value("summary", "") == "core implementation", "file_content attaches the cached summary");
+        json peek = unwrap(tools::call_tool("file_content", {{"repo_id", sum_id}, {"file_path", "core.cpp"}}), err);
+        check(!err && peek.value("summary_status", "") == "ok" && !peek.contains("summary"),
+              "the default outline reports that a valid summary exists, without its text");
+        json fc = unwrap(tools::call_tool("file_content",
+            {{"repo_id", sum_id}, {"file_path", "core.cpp"}, {"mode", "summary"}}), err);
+        check(!err && fc.value("summary", "") == "core implementation",
+              "mode 'summary' attaches the cached summary");
         check(fc.value("summary_state", "") == "ok" &&
                   fc.value("summary_verification_state", "") == "unverified" &&
                   fc.value("summary_model_version", "") == "test-model-3",
@@ -812,7 +918,11 @@ int main() {
         check(new_sym, "self-heal picks up newly added symbol");
 
         // summary on a non-indexable file must fail loudly, not claim stored.
-        write_file(heal_root + "/data.bin", std::string("\x01\x02\x03\x00binary", 11));
+        // NOTE: the NUL is written as a separate literal on purpose — in C++ a hex
+        // escape consumes every following hex digit, so "\x00binary" is ONE escape
+        // (\x00b = 0x0B) followed by "inary": 9 bytes, and a 11-byte length request
+        // read past the end of it.
+        write_file(heal_root + "/data.bin", std::string("\x01\x02\x03" "\0" "binary", 10));
         unwrap(tools::call_tool("summary", {{"repo_id", heal_id}, {"file_path", "data.bin"}, {"write", "x"}}), err);
         check(err, "summary on non-indexable file errors (no false stored)");
 
@@ -1055,6 +1165,217 @@ int standalone_extra() { return 4; }
         unwrap(tools::call_tool("symbol_summary", {{"repo_id", repo.repo_id}, {"file_path", "/etc/passwd"}, {"symbol", "standalone"}}), err);
         check(err, "symbol_summary refuses a path outside the repository");
     }
+
+    // ---- symbol_source (MCP-03 'source di un simbolo' + MCP-04 stable identity) ----
+    {
+        bool err;
+        // Fixture reuse: symsum.cpp holds Left::handle, Right::handle (the same bare
+        // name in two scopes -> ambiguity) and standalone() (unambiguous).
+        const std::string ss = "symsum.cpp";
+        knowledge_store::KnowledgeStore store_for_symbols;
+        check(store_for_symbols.open(repository::lookup_repository(repo.repo_id).db_path),
+              "symbol_source test store opens");
+
+        // (a) Qualified identity resolves to exactly that symbol's body, with the
+        //     hash that binds it to the indexed bytes.
+        json src = unwrap(tools::call_tool("symbol_source",
+            {{"repo_id", repo.repo_id}, {"file_path", ss}, {"symbol", "Left::handle"}}), err);
+        check(!err && src.value("found", false) && src.value("status", "") == "ok" &&
+                  src.value("match_type", "") == "exact_qualified",
+              "symbol_source resolves a qualified name exactly");
+        check(src.value("symbol", "") == "Left::handle" && src.value("name", "") == "handle" &&
+                  src.value("symbol_type", "") == "function" && src.value("scope", "") == "Left" &&
+                  src.value("start_line", 0) == src.value("end_line", -1),
+              "the envelope carries the composite identity (file + qualified name + type) and the region");
+        check(src.value("content", "").find("return 1") != std::string::npos,
+              "mode 'source' (default) returns that symbol's body only");
+        check(src.value("content", "").find("Right") == std::string::npos &&
+                  src.value("content", "").find("standalone") == std::string::npos,
+              "the returned text is the symbol's region, not the file");
+        check(!src.value("body_hash", "").empty() && src.value("body_hash_verified", false),
+              "the body hash of the indexed snapshot is reported as a verified claim");
+        check(src.value("symbol_mode", "") == "source" && src.value("mode_decided_by", "") == "default",
+              "symbol_source defaults to the body level");
+
+        // (b) An ambiguous bare name is refused with both candidates, never guessed
+        //     (the same rule symbol_summary applies to a summary write).
+        json amb = unwrap(tools::call_tool("symbol_source",
+            {{"repo_id", repo.repo_id}, {"file_path", ss}, {"symbol", "handle"}}), err);
+        check(!err && !amb.value("found", true) &&
+                  amb.value("status", "") == summary_store::symbol_status::kAmbiguous,
+              "an ambiguous bare name is an explicit state, not an empty answer");
+        check(amb.value("candidates", json::array()).size() == 2,
+              "the ambiguity answer lists every candidate instead of picking one");
+        bool candidates_qualified = true;
+        for (const auto& c : amb["candidates"])
+            if (c.value("symbol", "").find("::") == std::string::npos) candidates_qualified = false;
+        check(candidates_qualified, "candidates are spelled with the qualified identity a later call can use");
+
+        // symbol_type narrows an otherwise ambiguous match to one symbol.
+        json typed_handle = unwrap(tools::call_tool("symbol_source",
+            {{"repo_id", repo.repo_id}, {"file_path", ss}, {"symbol", "handle"},
+             {"symbol_type", "function"}}), err);
+        check(!typed_handle.value("found", false) &&
+                  typed_handle.value("status", "") == summary_store::symbol_status::kAmbiguous,
+              "symbol_type filters candidates but cannot invent a unique match when two remain");
+
+        // (c) mode 'metadata' answers identity without paying for the body.
+        json meta = unwrap(tools::call_tool("symbol_source",
+            {{"repo_id", repo.repo_id}, {"file_path", ss}, {"symbol", "standalone"},
+             {"mode", "metadata"}}), err);
+        check(!err && meta.value("found", false) && !meta.contains("content") &&
+                  meta.contains("start_line") && meta.contains("body_hash"),
+              "mode 'metadata' returns the identity and region, no source text");
+        check(meta.value("hint", "").find("symbol_summary") != std::string::npos,
+              "the identity-only answer points at the cheaper knowledge path first");
+
+        // (d) A name with no symbol behind it is a state plus what IS available.
+        json missing = unwrap(tools::call_tool("symbol_source",
+            {{"repo_id", repo.repo_id}, {"file_path", ss}, {"symbol", "not_there"}}), err);
+        check(!err && !missing.value("found", true) &&
+                  missing.value("status", "") == summary_store::symbol_status::kNotFound,
+              "'no such symbol in this indexed file' is its own state");
+        check(missing.contains("available_symbols") && !missing["available_symbols"].empty(),
+              "a not-found answer offers the qualified names it does know about");
+
+        // A file whose extension no parser owns is a THIRD state: re-indexing it
+        // cannot help, and reading its text still works (through file_content).
+        write_file(repo_root + "/notes.unknownext", "int not_a_program() { return 0; }\n");
+        json unindexable = unwrap(tools::call_tool("symbol_source",
+            {{"repo_id", repo.repo_id}, {"file_path", "notes.unknownext"}, {"symbol", "not_a_program"}}), err);
+        check(!err && !unindexable.value("found", true) &&
+                  unindexable.value("status", "") == summary_store::symbol_status::kNotIndexable,
+              "a file outside the indexed set answers file_not_indexable, not symbol_not_indexed");
+
+        // A file with no live index record is a DIFFERENT state, with a different
+        // fix. Checked BEFORE any call that could self-heal this file: symbol_source
+        // re-parses a never-indexed file inline (DEP-03), so asking for the symbol
+        // first would answer from the snapshot it just created and make 'file_not_
+        // indexed' unobservable. The right fixture is a query whose name cannot
+        // match anything: it forces the empty-match branch, which then has to say
+        // WHY (no record) instead of guessing.
+        // file_not_indexed must be observable at all, and only one shape makes it
+        // so: a never-indexed source file is re-parsed inline by this very tool
+        // (DEP-03 self-heal), so its empty answer arrives as 'ok' from the snapshot
+        // just built. A record a scan tombstoned (IDX-02, the file was gone at the
+        // last scan) is different: every symbol query filters it, and nothing here
+        // resurrects it behind the caller's back. That is the state whose fix is an
+        // explicit re-index — which is then demonstrated in the same block.
+        // file_not_indexed is observable only in the one shape no self-heal can
+        // repair behind the caller's back: a record a repository scan reconciled as
+        // deleted (IDX-02 tombstone). A source file that was simply never indexed
+        // cannot be tested this way — symbol_source re-parses it inline (DEP-03) and
+        // answers from the snapshot it just built. A tombstone is different: every
+        // symbol query filters it, its symbols were dropped with it, and only an
+        // explicit re-index (or a scan seeing the file again) revives it.
+        write_file(repo_root + "/unindexed.cpp", "int never_indexed() { return 0; }\n");
+        unwrap(tools::call_tool("index", {{"repo_id", repo.repo_id}, {"file_path", repo_root + "/unindexed.cpp"}}), err);
+        check(!err, "the file is indexed first so its record exists to lose");
+        fs::remove(repo_root + "/unindexed.cpp");
+        json scan = unwrap(tools::call_tool("index", {{"repo_id", repo.repo_id}}), err);
+        check(!err && scan.value("files_reconciled_deleted", 0) >= 1, "a scan reconciles the deleted file (IDX-02)");
+        json nofile = unwrap(tools::call_tool("symbol_source",
+            {{"repo_id", repo.repo_id}, {"file_path", "unindexed.cpp"}, {"symbol", "never_indexed"}}), err);
+        check(!err && !nofile.value("found", true) &&
+                  nofile.value("status", "") == summary_store::symbol_status::kNoFile,
+              "'this file is not in the index' stays distinguishable from 'no such symbol'");
+        check(nofile.value("hint", "").find("index") != std::string::npos,
+              "the state names its own fix (re-index this file)");
+        write_file(repo_root + "/unindexed.cpp", "int never_indexed() { return 0; }\n");
+        unwrap(tools::call_tool("index", {{"repo_id", repo.repo_id}, {"file_path", repo_root + "/unindexed.cpp"}}), err);
+        json after_fix = unwrap(tools::call_tool("symbol_source",
+            {{"repo_id", repo.repo_id}, {"file_path", "unindexed.cpp"}, {"symbol", "never_indexed"}}), err);
+        check(!err && after_fix.value("found", false) &&
+                  after_fix.value("content", "").find("return 0") != std::string::npos,
+              "after the re-index the same identity resolves, proving the hint named the real fix");
+
+        // (e) Self-heal: an externally changed file is re-parsed here (through the one
+        //     update entry point), so a symbol read never answers line ranges that no
+        //     longer match the bytes on disk; and it reports what that invalidated.
+        write_file(repo_root + "/src_heal.h",
+                   "#pragma once\nint heal_me() { return 1; }\n");
+        unwrap(tools::call_tool("index", {{"repo_id", repo.repo_id}, {"file_path", repo_root + "/src_heal.h"}}), err);
+        json first = unwrap(tools::call_tool("symbol_source",
+            {{"repo_id", repo.repo_id}, {"file_path", "src_heal.h"}, {"symbol", "heal_me"}}), err);
+        check(!err && first.value("found", false) &&
+                  first.value("content", "").find("return 1") != std::string::npos,
+              "a freshly indexed symbol's body reads correctly");
+        write_file(repo_root + "/src_heal.h",
+                   "#pragma once\nint heal_me() { return 99; }\nint added_outside() { return 2; }\n");
+        json healed = unwrap(tools::call_tool("symbol_source",
+            {{"repo_id", repo.repo_id}, {"file_path", "src_heal.h"}, {"symbol", "heal_me"}}), err);
+        check(!err && healed.value("found", false) &&
+                  healed.value("content", "").find("return 99") != std::string::npos,
+              "a symbol of an externally changed file is read from the re-indexed snapshot (self-heal)");
+        check(healed.contains("index_status"), "the self-heal state is reported");
+
+        // (f) MCP-04's cross-tool contract: the identity file_content's outline shows
+        //     is the exact `symbol` argument symbol_source and symbol_summary accept.
+        json outline = unwrap(tools::call_tool("file_content",
+            {{"repo_id", repo.repo_id}, {"file_path", ss}}), err);
+        bool matched_identity = false;
+        for (const auto& s : outline.value("symbols", json::array())) {
+            if (s.value("symbol", "") == "Left::handle") {
+                matched_identity = true;
+                json via_outline = unwrap(tools::call_tool("symbol_source",
+                    {{"repo_id", repo.repo_id}, {"file_path", ss}, {"symbol", s["symbol"]}}), err);
+                check(!err && via_outline.value("found", false) &&
+                          via_outline.value("match_type", "") == "exact_qualified",
+                      "the qualified name file_content publishes resolves in symbol_source");
+                // The same string must select the SAME symbol in the other
+                // per-symbol tool. This file's summary for that identity was written
+                // against an earlier snapshot and later invalidated, so the honest
+                // answer is a stale state — what matters here is that it resolved the
+                // identity (echoing it with its live line range) instead of guessing
+                // across scopes or answering 'no such symbol'.
+                json sum = unwrap(tools::call_tool("symbol_summary",
+                    {{"repo_id", repo.repo_id}, {"file_path", ss}, {"symbol", s["symbol"]}}), err);
+                check(!err && sum.value("symbol", "") == s["symbol"].get<std::string>() &&
+                          sum.value("valid", false) && sum.value("status", "") == "ok" &&
+                          sum.value("start_line", 0) == src.value("start_line", -1),
+                      "the same identity is valid for symbol_summary, resolving the same symbol at the same region");
+            }
+        }
+        check(matched_identity, "file_content's outline exposes the qualified identity of a scoped symbol");
+
+        // A stored symbol summary survives and stays addressable by that identity.
+        json wrote = unwrap(tools::call_tool("symbol_summary",
+            {{"repo_id", repo.repo_id}, {"file_path", ss}, {"symbol", "standalone"},
+             {"write", "a standalone helper"}}), err);
+        check(!err && wrote.value("stored", false), "symbol summary stored for the identity");
+        json again = unwrap(tools::call_tool("symbol_source",
+            {{"repo_id", repo.repo_id}, {"file_path", ss}, {"symbol", "standalone"}}), err);
+        check(!err && again.value("found", false) &&
+                  again.value("body_hash", "") == wrote.value("body_hash", ""),
+              "symbol_source and symbol_summary agree on the same body hash for the same identity");
+
+        // MCP-03 (step 4): symbol_source body truncation cap
+        setenv("AI_TOOLS_FILE_CONTENT_MAX_BYTES", "20", 1);
+        json capped_sym = unwrap(tools::call_tool("symbol_source",
+            {{"repo_id", repo.repo_id}, {"file_path", ss}, {"symbol", "standalone"}}), err);
+        unsetenv("AI_TOOLS_FILE_CONTENT_MAX_BYTES");
+        check(!err && capped_sym.value("content_truncated", false),
+              "oversized symbol_source body is flagged content_truncated");
+        check(capped_sym.value("content_bytes_returned", 0) == 20 &&
+                  capped_sym.value("content_bytes_total", 0) > 20 &&
+                  capped_sym.value("content", "").size() == 20,
+              "symbol_source body is capped at configured bound, reporting total bytes");
+        check(capped_sym.value("hint", "").find("capped at 20") != std::string::npos &&
+                  capped_sym.value("hint", "").find("AI_TOOLS_FILE_CONTENT_MAX_BYTES") != std::string::npos,
+              "capped symbol_source hint points to file_content recovery and env override");
+
+        // (g) Boundary + argument contract, like every other tool.
+        unwrap(tools::call_tool("symbol_source",
+            {{"repo_id", repo.repo_id}, {"file_path", "/etc/passwd"}, {"symbol", "main"}}), err);
+        check(err, "symbol_source refuses a path outside the repository");
+        json bad = unwrap(tools::call_tool("symbol_source",
+            {{"repo_id", repo.repo_id}, {"file_path", ss}, {"symbol", "standalone"},
+             {"mode", "everything"}}), err);
+        check(err && bad.is_string() && bad.get<std::string>().find("metadata") != std::string::npos,
+              "an invalid symbol_source mode is rejected naming its levels");
+        unwrap(tools::call_tool("symbol_source", {{"file_path", ss}, {"symbol", "standalone"}}), err);
+        check(err, "symbol_source requires repo_id");
+    }
     // ---- execute (SEC-01 / SEC-02: SEC-18, SEC-08, SEC-07) ----
     {
         bool err;
@@ -1104,8 +1425,14 @@ int standalone_extra() { return 4; }
         check(!to.contains("exit_code") || to["exit_code"].is_null(), "no exit code for a timed-out run");
         check(waited < 4000, "the call returned promptly at the bound (no runaway wait)");
         // The whole process group was killed (kill(-pgid)): the sleep is gone.
+        // SIGKILL is delivered to the group synchronously, but each member's
+        // exit is async — a single `ps` snapshot can catch the grandchild still
+        // mid-teardown (the flake this poll exists to remove). Poll with a bound,
+        // without spawning `sleep` (which the probe itself would count); if an
+        // orphan were really still live after the bound, its count is reported
+        // and the assert fails honestly.
         json probe = unwrap(tools::call_tool("execute", {{"repo_id", repo.repo_id},
-                                                         {"command", "ps -eo stat,comm | awk '$1 !~ /^Z/ && $2 == \"sleep\" { count++ } END { print count+0 }'"}}), err);
+                                                         {"command", "deadline=$(( $(date +%s) + 3 )); while :; do c=$(ps -eo stat,comm | awk '$1 !~ /^Z/ && $2 == \"sleep\" { count++ } END { print count+0 }'); [ \"$c\" = 0 ] && { echo 0; break; }; [ $(date +%s) -ge $deadline ] && { echo \"$c\"; break; }; done"}}), err);
         check(!err && probe["stdout"].get<std::string>() == "0\n",
               "SEC-08: no orphaned process survives the timeout (group reaped)");
 
@@ -1451,9 +1778,12 @@ int standalone_extra() { return 4; }
         check(call_resp.contains("result") && call_resp["result"].contains("content"), "tools/call wrapped in result");
 
         // ---- payload deduplication (structuredContent carries the bulk body) ----
+        // MCP-03: the body only exists when a level asked for it, so the dedup rule
+        // is asserted on a call that actually returns one.
         json fc_req = {{"jsonrpc", "2.0"}, {"id", 5}, {"method", "tools/call"},
                        {"params", {{"name", "file_content"},
-                                   {"arguments", {{"repo_id", repo.repo_id}, {"file_path", "main.cpp"}}}}}};
+                                   {"arguments", {{"repo_id", repo.repo_id}, {"file_path", "main.cpp"},
+                                                 {"mode", "full"}}}}}};
         json fc_resp = json::parse(server::handle_request(fc_req.dump()));
         check(fc_resp["result"].contains("structuredContent"), "file_content exposes structuredContent");
         check(fc_resp["result"]["structuredContent"].contains("content"), "structuredContent carries the file body");
@@ -1462,6 +1792,16 @@ int standalone_extra() { return 4; }
         check(fc_text.value("content_omitted", false) == true, "text block flags the omitted body");
         check(fc_text.contains("returned_lines") && fc_text.contains("symbols"),
               "text block keeps the metadata and symbols");
+
+        // MCP-03: the default level has no body at all, so there is nothing to
+        // duplicate — the envelope is small on the wire, not just in the text block.
+        json fc_lean_req = {{"jsonrpc", "2.0"}, {"id", 21}, {"method", "tools/call"},
+                            {"params", {{"name", "file_content"},
+                                        {"arguments", {{"repo_id", repo.repo_id}, {"file_path", "main.cpp"}}}}}};
+        json fc_lean = json::parse(server::handle_request(fc_lean_req.dump()));
+        check(!fc_lean["result"]["structuredContent"].contains("content") &&
+                  fc_lean["result"]["structuredContent"].value("content_omitted", false),
+              "the default outline envelope carries no file body anywhere");
 
         json bad_req = {{"jsonrpc", "2.0"}, {"id", 4}, {"method", "bogus/method"}};
         json bad_resp = json::parse(server::handle_request(bad_req.dump()));

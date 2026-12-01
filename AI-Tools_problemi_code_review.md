@@ -38,7 +38,7 @@ individuati, organizzandoli per priorità.
 | SUM-04 | Risolto                             | Knowledge store    | Summary senza provenienza, timestamp o stato di verifica esplicito |
 | MCP-01 | Risolto                             | Tool API           | Alcuni parametri dichiarati nello schema non vengono applicati |
 | MCP-02 | Risolto                             | Tool API           | La descrizione di alcune ricerche non corrisponde al comportamento effettivo |
-| MCP-03 | Media                               | Context efficiency | `file_content` restituisce il file intero se non vengono specificati intervalli |
+| MCP-03 | Risolto                               | Context efficiency | `file_content` restituisce il file intero se non vengono specificati intervalli |
 | PAR-01 | Media                               | Parser             | Il fallback regex per linguaggi non riconosciuti non risulta raggiungibile nel flusso ordinario |
 | PAR-02 | Media                               | Call graph         | Le chiamate sono risolte principalmente per nome e possono essere ambigue |
 | PAR-03 | Media                               | Call graph         | La ricerca SQL con `LIKE` può produrre corrispondenze imprecise |
@@ -721,11 +721,27 @@ risolve overload semanticamente (PAR-02).
 
 ------------------------------------------------------------------------
 
-## MCP-03 --- `file_content` restituisce il file intero per default
+## MCP-03 --- `file_content` restituisce il file intero per default DONE
 
-**Priorità: Media rispetto all'obiettivo di ridurre i token**
+**Priorità originale: Media rispetto all'obiettivo di ridurre i token — Risolta**
 
-### Comportamento osservato
+> **Risolto (2026-11-30).** `file_content` ristrutturato a consumo progressivo:
+> l'omissione di `mode` e di range ora restituisce la modalità `outline` (DEFAULT economico:
+> metadati, simboli con identità MCP-04 e range, `body_hash`, stato dei riassunti per simbolo
+> `symbol_summary_states` e `summary_status`, con `content_omitted: true` e 0 token di sorgente).
+> I livelli espliciti dichiarati nell'enum sono: `outline`, `metadata` (solo dimensioni/hash/status),
+> `signature` (identità + firma dichiarata per simbolo, nessun corpo), `summary` (include testo
+> riassunti file e simboli), `source` (testo del file o dell'intervallo richiesto) e `full` (tutto
+> contemporaneamente, opt-in). La regola di selezione (`resolve_read_mode()`, condivisa) garantisce
+> retrocompatibilità: una chiamata con `start_line`/`end_line` senza `mode` implica `source`
+> (`decided_by: "line_range"`). Output protetto da cap onesto `AI_TOOLS_FILE_CONTENT_MAX_BYTES`
+> (default 262144 byte; disabilitabile con 0): in caso di troncamento espone `content_truncated: true`,
+> `content_bytes_total`, `content_bytes_returned` e un hint con la riga di resume (`start_line=N`).
+> Paginazione `limit`/`offset` uniforme su `symbols` e `symbol_summary_states` (`<arr>_total/_returned/_truncated/_next_offset`).
+> Test: `tests/test_tools.cpp` ("file_content inspect with MCP-03 retrieval modes", matrice dei livelli,
+> troncamento configurabile con riga di resume, paginazione); TEST-01: T-23, T-24.
+
+### Comportamento osservato (prima del fix)
 
 Se non vengono forniti `start_line` ed `end_line`, il tool può
 restituire l'intero file. La presenza di una summary non impedisce
@@ -745,11 +761,36 @@ completo.
 La modalità predefinita dovrebbe essere quella meno costosa e più
 circoscritta, purché non nasconda informazioni necessarie.
 
+### Intervento applicato
+
+Implementato il resolver uniforme `resolve_read_mode()`, lo schema con enum delle 6 modalità,
+la separazione tra payload di metadati/identità (`outline`) e testo del codice (`source`/`full`),
+il troncamento con contatori onesti e ripresa garantita via riga, e la paginazione uniforme per gli inventari.
+
 ------------------------------------------------------------------------
 
-## MCP-04 --- Identità e riferimenti ai simboli da rendere stabili
+## MCP-04 --- Identità e riferimenti ai simboli da rendere stabili DONE
 
-**Priorità: Media, miglioramento progettuale**
+**Priorità originale: Media, miglioramento progettuale — Risolta**
+
+> **Risolto (2026-11-30).** Stabilita l'identità del simbolo come **chiave composta**
+> `file_path + qualified_name + symbol_type`, senza ricorrere a ID surrogati fragili alle
+> reindicizzazioni. La versione dell'identità è vincolata al `body_hash` (SHA-256 del corpo live estratto
+> dal parser, IDX-03). Aggiunto il **nuovo 12° tool `symbol_source`**: permette la lettura chirurgica del corpo
+> (`mode: "source"`, default) o dei metadati/firma (`mode: "metadata"`) di **esattamente un simbolo**.
+> Garanzie di freschezza: verifica per hash (IDX-04) da un solo buffer in memoria (IDX-03), mai per timestamp;
+> un indice non aggiornato risponde `stale_file_index` senza consegnare corpi indovinati; l'ambiguità su nomi bare
+> rifiuta sempre l'ipotesi e restituisce l'elenco `candidates[]` qualificati; separati gli stati vuoti
+> `symbol_not_indexed` (con `available_symbols[]`), `file_not_indexed`, `file_unindexable` e `read_failed`.
+> `symbol_search` dichiara nelle descrizioni e nei docs che la grafia `qualified_name` mostrata è l'argomento
+> `symbol` esatto da usare in `symbol_summary` e `symbol_source`. Self-healing per-file integrato con report
+> di invalidazione dipendenti (DEP-03).
+> Test: engine `read_symbol_source` in `tests/test_store.cpp` (match qualificato, candidati su ambiguità,
+> stati vuoti, staleness by hash, righe legacy pre-SUM-01 con hash misurato `body_hash_verified:false`,
+> esclusione tombstone); layer MCP in `tests/test_tools.cpp` (risoluzione qualificata, default `source`,
+> ambiguità con candidati, modalità `metadata`, boundary, cap troncamento); TEST-01: T-25, T-26, T-27.
+
+### Comportamento osservato (prima del fix)
 
 Per sostenere summary per funzione e recupero preciso, è opportuno che i
 tool possano riferirsi a un simbolo in modo non ambiguo.
@@ -757,8 +798,16 @@ tool possano riferirsi a un simbolo in modo non ambiguo.
 Un semplice nome non basta in presenza di: - overload; - metodi omonimi
 in classi diverse; - namespace; - template; - funzioni anonime o locali.
 
+### Intervento suggerito
+
 Introdurre un ID del simbolo o una chiave composta stabile, accompagnata
 da qualified name e firma.
+
+### Intervento applicato
+
+Adottata la chiave composta `file_path + qualified_name + symbol_type` versionata da `body_hash`
+in tutti i tool per-simbolo (`symbol_summary`, `file_content outline`, `symbol_source`). Creato il
+12° tool `symbol_source` per la lettura del corpo singolo a costo token minimo con verifica hash rigida.
 
 ------------------------------------------------------------------------
 
@@ -1084,6 +1133,11 @@ problemi individuati.
 | T-20 | Scansione completa assesta la catena di un header cambiato (main loop + stabilizzazione), nessun record stale residuo, copertura `full_fresh` (DEP-03, DONE) | Alta |
 | T-21 | Modifica mono-file non invalida un chiamante (solo archi include/import propagano) (DEP-03, DONE) | Media |
 | T-22 | Tool MCP mono-file (`index` con `file_path`, `file_content`, `summary`) riportano i dipendenti invalidati e la copertura stale con hint; scansione completa li assesta (DEP-03, DONE: test_tools DEP-03) | Alta |
+| T-23 | Default `file_content` in modalità `outline` senza corpo file + identità MCP-04 e body hash dei simboli (MCP-03/MCP-04, DONE: test_tools "file_content inspect with MCP-03 retrieval modes") | Alta |
+| T-24 | Troncamento controllato `AI_TOOLS_FILE_CONTENT_MAX_BYTES` con `content_truncated`, total bytes e riga di resume (MCP-03, DONE: test_tools "oversized file_content response") | Media |
+| T-25 | `symbol_source` risolve identità qualificata con hash del corpo; rifiuta ambiguità con `candidates[]` (MCP-04, DONE: test_store / test_tools "symbol_source") | Alta |
+| T-26 | `symbol_source` rifiuta file modificato con `stale_file_index` per hash (IDX-04); self-heal o reindicizzazione ripristina la freschezza (MCP-04, DONE: test_store / test_tools) | Alta |
+| T-27 | Riga pre-SUM-01 senza hash memorizzato: hash calcolato ma `body_hash_verified:false`, certificato al re-index (MCP-04, DONE: test_store "legacy row") | Media |
 
 ### Nota sui test esistenti
 

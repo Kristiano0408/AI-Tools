@@ -141,6 +141,8 @@ inline constexpr const char* kStaleFile = "stale_file_index";    // the file's i
 inline constexpr const char* kAmbiguous = "ambiguous_symbol";    // several symbols match: candidates filled
 inline constexpr const char* kNotFound = "symbol_not_indexed";   // no live symbol matches in this file
 inline constexpr const char* kNoFile = "file_not_indexed";       // the file has no live index record
+inline constexpr const char* kNotIndexable = "file_not_indexable"; // the file's type is outside the index:
+                                                                    // no record exists and none could be created
 }
 
 struct SymbolSummaryInfo {

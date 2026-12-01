@@ -317,6 +317,33 @@ std::string handle_file_content(const ToolContext& ctx) {
     json result = json::object();
     result["path"] = abs_path;
 
+    // MCP-03: which level answers this call. A level, not a size: an agent that
+    // wants a signature or a cached summary used to receive (and pay for) the
+    // whole file because that was the only shape this tool had.
+    static const std::vector<std::string> kModes = {"outline", "metadata", "signature",
+                                                    "summary", "source", "full"};
+    const ReadMode read = resolve_read_mode(arguments, kModes, "outline", "source");
+    const std::string& mode = read.mode;
+    result["mode"] = mode;
+    result["mode_decided_by"] = read.decided_by;
+
+    bool want_symbols = false;  // identity inventory (no signature text)
+    bool want_signature = false;
+    bool want_summary_text = false;
+    bool want_summary_state = false;
+    bool want_content = false;
+    if (mode == "full") {
+        want_symbols = want_signature = want_summary_text = want_summary_state = want_content = true;
+    } else if (mode == "outline") {
+        want_symbols = want_summary_state = true;
+    } else if (mode == "signature") {
+        want_symbols = want_signature = true;
+    } else if (mode == "summary") {
+        want_summary_text = want_summary_state = want_symbols = true;
+    } else if (mode == "source") {
+        want_content = true;
+    }
+
     // Cached metadata when indexed and fresh
     auto rows = store.query(
         "SELECT language, file_type, size_bytes, line_count, content_hash FROM files WHERE repo_id = ? AND path = ? AND is_deleted = 0 ORDER BY last_indexed_at DESC LIMIT 1",
@@ -342,27 +369,65 @@ std::string handle_file_content(const ToolContext& ctx) {
         result["index_status"] = repo_id.empty() ? "not_indexed" : "fresh";
     }
 
-    // Symbols from the index
-    auto symbols = store.query(
-        "SELECT name, symbol_type, start_line, end_line, scope FROM symbols "
-        "WHERE file_id IN (SELECT file_id FROM files WHERE repo_id = ? AND path = ? AND is_deleted = 0) ORDER BY start_line",
-        abs_path);
-    if (!repo_id.empty() && symbols.empty()) {
-        symbols = store.query(
-            "SELECT name, symbol_type, start_line, end_line, scope FROM symbols "
-            "WHERE file_id IN (SELECT file_id FROM files WHERE path = ? AND is_deleted = 0) ORDER BY start_line",
-            abs_path);
+    // MCP-04: the symbol inventory carries the identity a per-symbol tool needs,
+    // so the cheap levels of this tool are actually useful — an agent can pick a
+    // symbol it already has knowledge about, or pass the name it sees straight to
+    // symbol_summary / symbol_source. `symbol` is the composite key's qualified
+    // spelling; symbol_id is never exposed as a reference (SUM-01: index_snapshot
+    // recreates those rows on every re-index, so they identify nothing).
+    //
+    // list_file_symbol_regions replaces the two hand-written queries that used to
+    // sit here: they selected name/type/lines/scope only, which is why the identity
+    // columns (qualified_name, signature, body_hash) that the index already stores
+    // were invisible to the agent, and it duplicated the region SQL in three places.
+    auto regions = repo_id.empty()
+                       ? symbol_index::list_file_symbol_regions_by_path(store, abs_path)
+                       : symbol_index::list_file_symbol_regions(store, repo_id, abs_path);
+    if (store.last_query_failed()) {
+        // DB-01: an empty inventory from a failed read is not 'this file has no
+        // symbols'. Say which it is rather than reporting a confident outline of
+        // an unknowable file. The content itself is still readable below.
+        result["symbol_inventory_error"] = store.get_error();
+        regions.clear();
     }
-    for (const auto& s : symbols) {
-        result["symbols"].push_back({{"name", s[0]}, {"type", s[1]}, {"start_line", std::stoi(s[2])}, {"end_line", std::stoi(s[3])}, {"scope", s[4]}});
+    if (want_symbols || want_signature) {
+        for (const auto& region : regions) {
+            json entry{{"symbol", region.qualified_name},
+                       {"name", region.name},
+                       {"qualified_name", region.qualified_name},
+                       {"symbol_type", region.symbol_type},
+                       {"type", region.symbol_type}, // kept: pre-MCP-04 callers read "type"
+                       {"start_line", region.start_line},
+                       {"end_line", region.end_line},
+                       {"scope", region.scope}};
+            if (want_signature) entry["signature"] = region.signature.empty() ? region.name : region.signature;
+            if (region.has_body_hash) entry["body_hash"] = region.body_hash;
+            else entry["body_hash_verified"] = false; // pre-SUM-01 row: never assumed valid
+            result["symbols"].push_back(entry);
+        }
+        paginate_array(result["symbols"], arguments, result, "symbols", 50);
+        if (result.contains("symbols")) result["has_symbols"] = !result["symbols"].empty();
     }
 
     // Valid cached summary, with its provenance (SUM-04): the text is DERIVED
     // knowledge, attached to this file's content hash, so the reader must be able
     // to tell how current and how verified it is instead of treating it as source.
+    //
+    // MCP-03 splits the two halves of that: the STATE (is there a usable claim for
+    // this file, and for each of its symbols?) is reported by every mode except
+    // 'source'/'metadata', because it is what tells an agent to stop reading; the
+    // TEXT is only paid for by 'summary' and 'full'.
     summary_store::FileSummaryInfo summary_info;
     std::string summary = summary_store::get_file_summary(store, repo_id, abs_path, summary_info);
-    if (!summary.empty()) {
+    if (want_summary_state) {
+        if (summary.empty()) {
+            result["summary_status"] = summary_info.status;
+            if (summary_info.has_summary_row) result["summary_stale"] = true;
+        } else {
+            result["summary_status"] = summary_info.status;
+        }
+    }
+    if (want_summary_text && !summary.empty()) {
         result["summary"] = summary;
         result["summary_state"] = summary_info.status;
         result["summary_verification_state"] = summary_info.verification_state;
@@ -370,20 +435,85 @@ std::string handle_file_content(const ToolContext& ctx) {
         if (!summary_info.prompt_version.empty()) result["summary_prompt_version"] = summary_info.prompt_version;
     }
 
-    // Content, optionally ranged
+    // MCP-03/IDX-04: the per-symbol states, which is where AI-Tools actually saves
+    // tokens — a symbol with a valid summary needs no source read at all. State
+    // only (no text) unless the mode asked for text.
+    if (want_summary_state && !repo_id.empty() && !regions.empty() &&
+        result.value("index_status", "") == "fresh") {
+        auto inventory = summary_store::list_symbol_summaries(store, repo_id, abs_path);
+        if (!inventory.empty()) {
+            for (const auto& row : inventory) {
+                json entry{{"symbol", row.region.qualified_name},
+                          {"symbol_type", row.region.symbol_type},
+                          {"summary", row.has_valid_summary ? "valid"
+                                                           : (row.has_stale_summary ? "stale" : "none")}};
+                if (row.has_valid_summary) {
+                    entry["verification_state"] = row.verification_state;
+                    if (want_summary_text && !row.summary_text.empty()) entry["text"] = row.summary_text;
+                }
+                result["symbol_summary_states"].push_back(entry);
+            }
+            paginate_array(result["symbol_summary_states"], arguments, result, "symbol_summary_states", 50);
+        }
+    }
+
+    // MCP-03: the source. A range is honored exactly as before; WITHOUT a range it
+    // is the whole file, which is a deliberate opt-in ('mode":"full", or a bare
+    // 'source') and is named as such, because `outline` is what a caller gets by
+    // default now and a whole file must never arrive silently.
     int start_line = arguments.contains("start_line") ? arguments["start_line"].get<int>() : 1;
     int end_line = arguments.contains("end_line") ? arguments["end_line"].get<int>() : -1;
     if (start_line < 1) return tool_error("start_line must be >= 1");
     if (end_line != -1 && end_line < start_line) return tool_error("end_line must be >= start_line");
 
-    auto lines = file_utils::read_lines(abs_path, start_line, end_line);
-    std::string content;
-    for (size_t i = 0; i < lines.size(); ++i) {
-        content += lines[i];
-        if (i + 1 < lines.size()) content += "\n";
+    if (want_content) {
+        auto lines = file_utils::read_lines(abs_path, start_line, end_line);
+        std::string content;
+        for (size_t i = 0; i < lines.size(); ++i) {
+            content += lines[i];
+            if (i + 1 < lines.size()) content += "\n";
+        }
+        const int64_t total = static_cast<int64_t>(content.size());
+        const int64_t cap = output_byte_cap();
+        if (cap >= 0 && total > cap) {
+            // Capping must be visible: a body cut in half and presented as the
+            // whole is a wrong answer, not a cheaper one (same honesty rule as
+            // execute's output cap, SEC-01).
+            content = content.substr(0, static_cast<size_t>(cap));
+            result["content_truncated"] = true;
+            result["content_bytes_total"] = total;
+            result["content_bytes_returned"] = cap;
+            // How many lines fit inside the cap: the exact place to resume from.
+            int resumable = start_line;
+            int64_t bytes = 0;
+            for (size_t i = 0; i < lines.size(); ++i) {
+                const int64_t next = static_cast<int64_t>(lines[i].size()) + 1;
+                if (bytes + next > cap) break;
+                bytes += next;
+                ++resumable;
+            }
+            result["hint"] = "Content capped at " + std::to_string(cap) + " of " + std::to_string(total) +
+                             " bytes. Read the rest with start_line=" + std::to_string(resumable) +
+                             " (mode 'source'), or raise AI_TOOLS_FILE_CONTENT_MAX_BYTES.";
+        } else if (!arguments.contains("start_line") && !arguments.contains("end_line")) {
+            result["hint"] = "mode 'source' without a range returned the whole file (" +
+                             std::to_string(lines.size()) + " lines). For less output: file_content with "
+                             "mode 'outline' (identity + summary states), or symbol_source for one "
+                             "symbol's body (symbol_summary first: a valid per-symbol summary needs no "
+                             "source read at all).";
+        }
+        result["content"] = content;
+        result["returned_lines"] = static_cast<int>(lines.size());
+    } else {
+        result["content_omitted"] = true;
+        result["returned_lines"] = 0;
+        if (mode == "outline") {
+            result["hint"] = "No file text returned (mode 'outline'): metadata, symbol identities with "
+                             "their line ranges and body hashes, and each symbol's summary state. Ask "
+                             "mode 'source' with start_line/end_line for a range, symbol_source for one "
+                             "symbol's body, or mode 'summary' for cached summaries before reading.";
+        }
     }
-    result["content"] = content;
-    result["returned_lines"] = static_cast<int>(lines.size());
 
     // DEP-03: when the self-heal above superseded a different version of this
     // file, say what that invalidated — otherwise the agent has no signal that
@@ -404,6 +534,163 @@ std::string handle_file_content(const ToolContext& ctx) {
     }
 
     return tool_result(result);
+}
+
+// MCP-03/MCP-04: `symbol_source` answers the two questions the file-level tools
+// could only answer badly before: "what exactly is this symbol?" (identity only,
+// mode 'metadata') and "show me this symbol's body" (mode 'source'). Both select
+// through the same composite identity every per-symbol tool uses
+// (file_path + qualified_name + symbol_type), never through a name guess.
+//
+// Deliberately NOT behind ensure_repo_indexed(): the question is about one file's
+// region, and a per-file answer does not depend on whether the repository as a
+// whole has been scanned — the same rule symbol_summary already follows. What it
+// DOES depend on is whether this file's index still matches the bytes on disk,
+// which read_symbol_source() establishes by content hash (IDX-03/IDX-04) instead
+// of assuming it.
+std::string handle_symbol_source(const ToolContext& ctx) {
+    PERF_SCOPE("handler.symbol_source");
+    const json& arguments = ctx.arguments;
+    const std::string& repo_id = ctx.repo_id;
+    knowledge_store::KnowledgeStore& store = ctx.store;
+    const repository::RepoInfo& repo = ctx.repo;
+
+    if (repo_id.empty()) return tool_error("symbol_source requires repo_id");
+
+    const std::string file_path = guarded_path(repo, arguments["file_path"].get<std::string>());
+    if (file_path.empty())
+        return tool_error("Path escapes repository boundary: " + arguments["file_path"].get<std::string>());
+    const std::string symbol = arguments["symbol"].get<std::string>();
+    if (symbol.empty()) return tool_error("symbol_source symbol must not be empty");
+    const std::string symbol_type =
+        arguments.contains("symbol_type") ? arguments["symbol_type"].get<std::string>() : std::string();
+
+    static const std::vector<std::string> kModes = {"source", "metadata"};
+    const ReadMode mode = resolve_read_mode(arguments, kModes, "source", "source");
+
+    // Dep-03: same single update entry point as every other per-file tool. A
+    // symbol read is a per-file read, so a file changed outside this server is
+    // re-parsed here (through index_snapshot) and its dependents invalidated,
+    // instead of answering from the superseded index.
+    indexer::UpdateReport refreshed;
+    if (indexer::needs_indexing(store, file_path, repo_id)) {
+        refreshed = indexer::index_file(store, file_path, repo_id);
+    }
+
+    auto source = symbol_index::read_symbol_source(store, repo_id, file_path, symbol, symbol_type);
+
+    json out = {{"path", file_path},
+                {"repo_id", repo_id},
+                {"symbol_mode", mode.mode},
+                {"mode_decided_by", mode.decided_by}};
+
+    auto status_of = [](symbol_index::SymbolStaleness staleness) -> std::string {
+        // The documented vocabulary is the one symbol_summary already publishes
+        // (symbol_index keeps the enum and never invents strings), so the two
+        // per-symbol tools cannot disagree about the same state.
+        using S = symbol_index::SymbolStaleness;
+        switch (staleness) {
+            case S::file_index_stale:   return std::string(summary_store::symbol_status::kStaleFile);
+            case S::file_unindexable:   return std::string(summary_store::symbol_status::kNotIndexable);
+            case S::symbol_not_indexed: return std::string(summary_store::symbol_status::kNotFound);
+            case S::file_not_indexed:   return std::string(summary_store::symbol_status::kNoFile);
+            case S::ambiguous:          return std::string(summary_store::symbol_status::kAmbiguous);
+            case S::read_failed:        return std::string(summary_store::summary_status::kReadFailed);
+            case S::none:               break;
+        }
+        return std::string(summary_store::symbol_status::kOk);
+    };
+
+    if (!source.ok) {
+        const std::string status = status_of(source.staleness);
+        out["symbol"] = symbol;
+        out["status"] = status;
+        out["found"] = false;
+        if (!source.candidates.empty()) {
+            json items = json::array();
+            for (const auto& c : source.candidates)
+                items.push_back({{"symbol", c.qualified_name},
+                                 {"name", c.name},
+                                 {"symbol_type", c.symbol_type},
+                                 {"start_line", c.start_line},
+                                 {"end_line", c.end_line}});
+            out["candidates"] = items;
+            out["hint"] = "Several symbols match this name (overload, same name in different scopes). "
+                          "Repeat with one qualified symbol from candidates, or add symbol_type to filter.";
+        } else if (source.staleness == symbol_index::SymbolStaleness::symbol_not_indexed) {
+            auto symbols = symbol_index::list_file_symbol_regions(store, repo_id, file_path);
+            json items = json::array();
+            for (size_t i = 0; i < symbols.size() && i < 25; ++i)
+                items.push_back({{"symbol", symbols[i].qualified_name},
+                                 {"symbol_type", symbols[i].symbol_type},
+                                 {"start_line", symbols[i].start_line}});
+            out["available_symbols"] = items;
+            out["hint"] = "No indexed symbol with this name in this file. Read one of available_symbols "
+                          "(qualified names) instead of guessing.";
+        } else if (source.staleness == symbol_index::SymbolStaleness::file_not_indexed) {
+            out["hint"] = "This file has no live index record. Re-index it (index tool with file_path) "
+                          "and read again.";
+        } else if (source.staleness == symbol_index::SymbolStaleness::file_unindexable) {
+            out["hint"] = "This file's type is outside the index (no parser owns this extension), so it "
+                          "has no symbols to read. Read such a file with file_content (mode 'source').";
+        } else if (source.staleness == symbol_index::SymbolStaleness::file_index_stale) {
+            out["hint"] = "The file's bytes on disk no longer match its index record: its stored line "
+                          "ranges may not be this symbol's region anymore, so no body was returned. "
+                          "Call the index tool with file_path and read again.";
+        } else {
+            out["hint"] = "The file or its index could not be read. Check the path and retry.";
+        }
+        attach_dependents_report(out, refreshed);
+        out["index_status"] = "index_stale";
+        return tool_result(out);
+    }
+
+    out["found"] = true;
+    out["status"] = summary_store::symbol_status::kOk;
+    out["symbol"] = source.ref.qualified_name;
+    out["name"] = source.name;
+    out["qualified_name"] = source.ref.qualified_name;
+    out["symbol_type"] = source.ref.symbol_type;
+    out["match_type"] = source.match_type;
+    out["start_line"] = source.ref.start_line;
+    out["end_line"] = source.ref.end_line;
+    out["body_hash"] = source.ref.body_hash;
+    out["body_hash_verified"] = source.ref.body_hash_verified;
+    out["index_status"] = "fresh"; // proven by content hash inside read_symbol_source (IDX-03/IDX-04)
+    if (!source.scope.empty()) out["scope"] = source.scope;
+    if (!source.ref.signature.empty()) out["signature"] = source.ref.signature;
+
+    if (mode.mode == "source") {
+        out["content"] = source.body;
+        out["returned_lines"] = source.ref.end_line - source.ref.start_line + 1;
+        // A symbol's region is bounded by the parser, so the cap rarely bites.
+        // When it does (a generated body or a whole-file symbol), the truncation
+        // is reported with the real size and the recovery range (MCP-03: never a
+        // partial body presented as the complete one).
+        const int64_t total = static_cast<int64_t>(source.body.size());
+        const int64_t cap = output_byte_cap();
+        if (cap >= 0 && total > cap) {
+            out["content"] = source.body.substr(0, static_cast<size_t>(cap));
+            out["content_truncated"] = true;
+            out["content_bytes_total"] = total;
+            out["content_bytes_returned"] = cap;
+            out["hint"] = "The symbol's body was capped at " + std::to_string(cap) + " of " +
+                          std::to_string(total) + " bytes. Read the remainder with file_content "
+                          "(mode 'source') using a start_line above the returned prefix, or raise "
+                          "AI_TOOLS_FILE_CONTENT_MAX_BYTES.";
+        } else if (!source.ref.body_hash_verified) {
+            out["hint"] = "This index record predates the stored body-hash column: body_hash was measured "
+                          "from the verified content for this answer but is not yet a persisted claim "
+                          "(body_hash_verified:false). Re-index the file to store it.";
+        }
+    } else {
+        out["hint"] = "Identity only (mode 'metadata'): no symbol body was returned. Omit mode to read "
+                      "the body, or use symbol_summary first — a valid summary answers most questions "
+                      "without any source read.";
+    }
+
+    attach_dependents_report(out, refreshed);
+    return tool_result(out);
 }
 
 std::string handle_dependency_graph(const ToolContext& ctx) {

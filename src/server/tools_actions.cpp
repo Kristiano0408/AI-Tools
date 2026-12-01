@@ -464,9 +464,9 @@ std::string handle_symbol_summary(const ToolContext& ctx) {
             out["end_line"] = live[0].end_line;
             if (!info.body_hash.empty()) out["body_hash"] = info.body_hash;
         }
-        out["hint"] = "A summary is stored for this symbol but its body changed since. Read lines "
-                      "start_line..end_line of this file and write an updated summary (file_path + "
-                      "symbol + write).";
+        out["hint"] = "A summary is stored for this symbol but its body changed since. Re-read the "
+                      "symbol's current body with symbol_source (file_path + symbol, mode 'source') and "
+                      "write an updated summary (file_path + symbol + write).";
     } else if (info.status == summary_store::symbol_status::kAmbiguous) {
         json cands = json::array();
         for (const auto& c : info.candidates) {
@@ -482,8 +482,8 @@ std::string handle_symbol_summary(const ToolContext& ctx) {
         out["hint"] = "The file is not in the persisted index or its bytes are newer than its index "
                       "record: re-index it (index tool with file_path) and read again.";
     } else if (info.status == summary_store::symbol_status::kNone) {
-        out["hint"] = "No summary is stored for this symbol. Read its region (file_content with "
-                      "start_line/end_line) and store one (file_path + symbol + write).";
+        out["hint"] = "No summary is stored for this symbol. Read its body (symbol_source with file_path "
+                      "+ symbol) and store one (file_path + symbol + write).";
     } else {
         out["hint"] = "This file has no indexed symbol with that name.";
     }

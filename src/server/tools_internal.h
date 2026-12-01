@@ -66,6 +66,42 @@ std::string validate_arguments(const std::string& tool_name, const json& argumen
 // that is a shape of the client's request, not a bad argument.
 std::optional<json> drop_null_optionals(const std::string& tool_name, const json& arguments);
 
+// ---- progressive retrieval modes (MCP-03) ----
+//
+// A read tool must not default to the most expensive shape. `file_content` used
+// to return the whole file whenever no line range was given, so an agent that
+// only needed a signature or a summary still paid for the full source. Each read
+// tool now declares its levels as a schema enum, and ONE documented rule decides
+// which one answers:
+//   1. an explicit `mode` always wins;
+//   2. otherwise a line range implies the range level (`source` for file_content),
+//      so every ranged call written before this change behaves exactly as before;
+//   3. otherwise the cheapest level that still answers the common question
+//      (`outline` for file_content; `source` for symbol_source, whose whole
+//      purpose is one symbol's body).
+// validate_arguments() already rejects a value outside the declared enum before a
+// handler runs; this resolver only decides the default, and reports which rule
+// applied so the envelope never leaves an agent guessing why the answer came back
+// at the level it did.
+struct ReadMode {
+    std::string mode;       // the level that will answer
+    std::string decided_by; // "explicit" | "line_range" | "default"
+};
+
+// Implemented in tools_support.cpp; shared by every tool with progressive levels
+// so the rule above cannot drift between two handlers.
+ReadMode resolve_read_mode(const json& arguments, const std::vector<std::string>& allowed,
+                          const std::string& default_mode, const std::string& range_mode);
+
+// Byte cap for the source a read tool returns (MCP-03). Like execute's limits
+// (SEC-01), it comes from the environment, never from the arguments: a client
+// cannot widen the bound it is subject to. AI_TOOLS_FILE_CONTENT_MAX_BYTES
+// overrides the default; 0 disables the cap. A value <= 0 is returned as -1 and
+// means "no cap"; a capped answer must always report the real size alongside
+// `content_truncated`, because a truncated body presented as a complete one is
+// a wrong answer, not a cheaper one.
+int64_t output_byte_cap();
+
 std::vector<std::string> registered_repo_ids();
 
 // Gate for repository-level queries: guarantees that the persisted index
@@ -110,6 +146,7 @@ std::string guarded_path(const repository::RepoInfo& repo, const std::string& fi
 std::string handle_repository_search(const ToolContext& ctx);
 std::string handle_symbol_search(const ToolContext& ctx);
 std::string handle_file_content(const ToolContext& ctx);
+std::string handle_symbol_source(const ToolContext& ctx);
 std::string handle_dependency_graph(const ToolContext& ctx);
 std::string handle_file_tree(const ToolContext& ctx);
 std::string handle_code_analysis(const ToolContext& ctx);

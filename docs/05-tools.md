@@ -1,4 +1,4 @@
-# 05 — Gli 11 tool MCP: specifiche e esempi reali
+# 05 — I 12 tool MCP: specifiche e esempi reali
 
 ## Formato del canale
 
@@ -41,27 +41,58 @@ Convenzione repository: i tool accettano `repo_id` oppure `path` (root del repos
 
 ---
 
-## 2. `file_content` — inspect di un file
+## 2. `file_content` — inspect e lettura progressiva di un file (MCP-03 / MCP-04)
 
-**Input**: `file_path` (assoluto o relativo alla root), `repo_id`, `start_line?`, `end_line?` (1-based, inclusivo).
-**Output**: `path, language, file_type, size_bytes, line_count, content_hash, index_status ("fresh"|"stale"), symbols[], summary?, content, returned_lines`.
+**Input**: `file_path` (obbligatorio), `repo_id?`, `path?`, `mode?` (`outline` default, `metadata`, `signature`, `summary`, `source`, `full`), `start_line?`, `end_line?` (1-based, inclusivo), `limit?`, `offset?`.
+
+**Modalità di recupero (`mode`)**:
+- `outline` (**default**): economico (nessun testo del file, `content_omitted: true`). Restituisce metadati del file, elenco dei simboli con la loro identità stabile (nome qualificato, tipo, righe, `body_hash`), stato dei riassunti per simbolo (`symbol_summary_states`) e stato del riassunto del file (`summary_status`). Permette all'agente di orientarsi senza consumare token di codice.
+- `metadata`: solo metadati essenziali (`path`, `language`, `file_type`, `size_bytes`, `content_hash`, `index_status`).
+- `signature`: come `outline`, ma include anche la firma (`signature`) di ciascun simbolo senza restituire il corpo del file.
+- `summary`: include il testo del riassunto semantico del file e i riassunti dei simboli memorizzati.
+- `source`: restituisce il testo del file (`content`), o l'intervallo `start_line..end_line`.
+- `full`: opt-in esplicito per avere contemporaneamente metadati, inventario simboli, firme, riassunti e corpo completo del file.
+
+**Regola di risoluzione del livello (`decided_by`)**:
+1. Un `mode` esplicito ha sempre la precedenza (`decided_by: "explicit"`).
+2. L'omissione di `mode` in presenza di `start_line` o `end_line` implica `source` (`decided_by: "line_range"`): le chiamate con intervallo mantengono piena retrocompatibilità.
+3. In assenza di `mode` e di intervallo, si applica il default economico `outline` (`decided_by: "default"`).
+
+**Contratto d'identità dei simboli (MCP-04)**:
+Nessun ID surrogato artificiale o fragile al re-index. L'identità di un simbolo è la **chiave composta**:
+`file_path + qualified_name + symbol_type`
+La versione del simbolo è determinata dal suo `body_hash` (SHA-256 del corpo estratto dal parser). Ogni elemento di `symbols[]` espone `symbol` (nome qualificato, es. `indexer::index_file`), `name`, `qualified_name`, `symbol_type`, `type`, `start_line`, `end_line`, `scope`, `body_hash` e `body_hash_verified` (impostato a `false` per record pre-SUM-01 non ancora re-indicizzati).
+
+**Troncamento e protezione token**:
+La lettura del corpo (`mode: "source"` o `"full"`) è protetta dalla variabile d'ambiente `AI_TOOLS_FILE_CONTENT_MAX_BYTES` (default 262.144 byte / 256 KiB; `<=0` disabilita il limite). In caso di superamento, la risposta riporta `content_truncated: true`, `content_bytes_total`, `content_bytes_returned` e un `hint` con il numero di riga esatto da cui riprendere la lettura (`start_line=N`) con un'altra chiamata mirata.
+
+**Paginazione simboli (11b)**:
+Con `limit` e `offset`, l'array `symbols` e l'array `symbol_summary_states` utilizzano il prefisso uniforme: `<nome_array>_total`, `<nome_array>_returned`, `<nome_array>_truncated` e `<nome_array>_next_offset`.
 
 ```json
+// Chiamata di default (outline economico, nessun codice sorgente sprecato)
 {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"file_content","arguments":
-  {"repo_id":"a386c17ff522c568","file_path":"src/engine/indexer.h","start_line":1,"end_line":10}}}
+  {"repo_id":"a386c17ff522c568","file_path":"src/engine/indexer.h"}}}
 ```
-Risposta reale:
+Risposta reale (outline):
 ```json
 {"path":"/home/franco/Documents/GitHub/AI-Tools/src/engine/indexer.h",
- "content":"#pragma once\n\n#include \"parser.h\"\n...","returned_lines":10,
  "language":"cpp","file_type":"header","size_bytes":544,"line_count":19,
  "content_hash":"d868b85c...","index_status":"fresh",
- "symbols":[{"name":"indexer","type":"namespace","start_line":8,"end_line":19,"scope":""},
-            {"name":"index_file","type":"function","start_line":11,"end_line":11,"scope":"indexer"},
-            {"name":"index_repository","type":"function","start_line":14,"end_line":14,"scope":"indexer"},
-            {"name":"needs_indexing","type":"function","start_line":17,"end_line":17,"scope":"indexer"}]}
+ "mode":"outline","mode_decided_by":"default","content_omitted":true,"returned_lines":0,
+ "symbols":[{"symbol":"indexer","name":"indexer","qualified_name":"indexer","symbol_type":"namespace","type":"namespace","start_line":8,"end_line":19,"scope":"","body_hash":"a1b2..."},
+            {"symbol":"indexer::index_file","name":"index_file","qualified_name":"indexer::index_file","symbol_type":"function","type":"function","start_line":11,"end_line":11,"scope":"indexer","body_hash":"c3d4..."}],
+ "summary_status":"no_summary",
+ "hint":"No file text returned (mode 'outline'): metadata, symbol identities with their line ranges and body hashes... Ask mode 'source' with start_line/end_line for a range, symbol_source for one symbol's body..."}
 ```
-**Errori**: `start_line < 1`, `end_line < start_line`, path fuori confine, file inesistente.
+
+```json
+// Chiamata mirata al sorgente con intervallo
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"file_content","arguments":
+  {"repo_id":"a386c17ff522c568","file_path":"src/engine/indexer.h","start_line":1,"end_line":10}}}
+// → mode "source", mode_decided_by "line_range", content presente (10 righe)
+```
+**Errori**: `start_line < 1`, `end_line < start_line`, `mode` non valido (rifiutato elencando i valori ammessi), path fuori confine, file inesistente.
 
 ---
 
@@ -90,7 +121,9 @@ Risposta reale (cross-repo):
 **Input**: `name` (obbligatorio), `repo_id?`, `path?`, `symbol_type?` (stessi valori tipizzati di `repository_search`), `limit?`, `offset?`.
 **Output**: `{symbols:[blocco testo con qualified name/signature/file/scope], match_mode, callers:["symbol (file)", ...]}`. `callers` è presente solo con `repo_id`.
 
-La risoluzione applica una sola tier, dalla più forte: `exact_qualified` (qualified name esatto), `exact_name` (nome bare esatto), `substring` (parte del nome bare o qualified). `match_mode` dichiara quale tier ha prodotto i risultati; i match `substring` sono approssimativi e accompagnati da un hint. Un qualified name è incluso nell'output quando differisce dal nome bare. Il call graph resta name-based e non risolve semanticamente overload o dispatch.
+La risoluzione applica una sola tier, dalla più forte: `exact_qualified` (qualified name esatto), `exact_name` (nome bare esatto), `substring` (parte del nome bare o qualified). `match_mode` dichiara quale tier ha prodotto i risultati; i match `substring` sono approssimativi e accompagnati da un hint. Un qualified name è incluso nell'output quando differisce dal nome bare.
+
+**Regola d'uso identità (MCP-04)**: la grafia qualificata mostrata nell'output (`qualified_name`, es. `indexer::index_file`) è l'argomento `symbol` esatto da passare a `symbol_summary` e `symbol_source` per selezionare univocamente il simbolo; i match di tier `substring` sono indizi per l'utente/agente, non riferimenti certi. Il call graph resta name-based e non risolve semanticamente overload o dispatch.
 
 ```json
 {"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"symbol_search","arguments":
@@ -266,6 +299,51 @@ Stati di lettura (nessuno e' mai un vuoto indistinguibile da un altro):
 ```json
 {"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"code_analysis","arguments":
   {"repo_id":"a386c17ff522c568","file_path":"src/engine/knowledge_store.cpp"}}}
+```
+
+---
+
+## 12. `symbol_source` — corpo o metadati di UN singolo simbolo (MCP-03 / MCP-04)
+
+**Input**: `repo_id`, `file_path`, `symbol` (obbligatori), `path?`, `symbol_type?` (`class`, `function`, `async_function`, `namespace`, `enum`, `struct`, `union`, `typedef`, `using`, `variable`, `decorator`, `kernel`, `device_function`, `host_function`), `mode?` (`source` default, `metadata`).
+
+**Obiettivo**:
+Recuperare il sorgente di **esattamente un simbolo** (la sua implementazione/corpo con `mode: "source"`, oppure la sola identità, firma e righe con `mode: "metadata"`), selezionato mediante l'identità stabile composta `file_path + qualified_name + symbol_type` (MCP-04). Risolve il problema del recupero chirurgico senza richiedere all'agente di calcolare o conoscere numeri di riga arbitrari per `file_content`.
+
+**Garanzie e comportamento**:
+1. **Verifica per hash, mai per timestamp (IDX-04)**: il file su disco viene letto una sola volta (`detail::read_file_content`), il suo hash viene confrontato con il `file_content_hash` indicizzato, e il corpo del simbolo viene estratto con `slice_lines` dallo stesso identico buffer (IDX-03). Se i byte su disco differiscono dall'indice, risponde `status: "stale_file_index"` senza restituire righe indovinate o scorrette.
+2. **Nessun guessing su ambiguità (PAR-03)**: se `symbol` è un nome bare che compare più volte nello stesso file (overload o metodi omonimi in classi diverse), il tool rifiuta la richiesta restituendo `status: "ambiguous_symbol"` e l'elenco completo `candidates[]` (con `symbol` qualificato, `name`, `symbol_type`, `start_line`, `end_line`), invitando a ripetere con il nome qualificato o con il filtro `symbol_type`.
+3. **Stati vuoti distinti**:
+   - `symbol_not_indexed`: il file è indicizzato ma non contiene quel simbolo. Riporta `available_symbols[]` (fino a 25 nomi qualificati disponibili).
+   - `file_not_indexed`: il file non è presente nell'indice live (es. tombstonato da una scansione o cancellato).
+   - `file_unindexable`: il file ha un'estensione non supportata da alcun parser (es. `.txt`, `.json`), con hint di usare `file_content mode source`.
+   - `file_index_stale`: il file su disco è stato modificato rispetto all'indice.
+4. **Self-healing automatico (DEP-03)**: se il file richiede reindicizzazione (`needs_indexing`), il tool lo ri-parsifica al volo aggiornando l'indice e propagando l'invalidazione ai file dipendenti (`dependents_invalidated`), esattamente come `file_content`.
+5. **Protezione token**: il corpo è soggetto a `AI_TOOLS_FILE_CONTENT_MAX_BYTES` come `file_content`. Se troncato, riporta `content_truncated: true`, `content_bytes_total`, `content_bytes_returned` e un hint per completare la lettura.
+
+```json
+// Lettura del corpo con nome qualificato
+{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"symbol_source","arguments":
+  {"repo_id":"a386c17ff522c568","file_path":"src/engine/indexer.cpp","symbol":"indexer::index_file"}}}
+```
+Risposta reale:
+```json
+{"found":true,"status":"ok","path":"src/engine/indexer.cpp","repo_id":"a386c17ff522c568",
+ "symbol":"indexer::index_file","name":"index_file","qualified_name":"indexer::index_file",
+ "symbol_type":"function","scope":"indexer","start_line":11,"end_line":25,
+ "signature":"indexer::UpdateReport indexer::index_file(knowledge_store::KnowledgeStore& store, const std::string& path, const std::string& repo_id)",
+ "body_hash":"7e4a1b...","body_hash_verified":true,"match_type":"exact_qualified",
+ "symbol_mode":"source","mode_decided_by":"default",
+ "content":"indexer::UpdateReport index_file(...) {\n    ...\n}",
+ "returned_lines":15,"index_status":"fresh"}
+```
+
+```json
+// Richiesta ambigua con nome bare
+{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"symbol_source","arguments":
+  {"repo_id":"a386c17ff522c568","file_path":"tests/sample.cpp","symbol":"handle"}}}
+// → {"found":false,"status":"ambiguous_symbol","candidates":[{"symbol":"Left::handle",...},{"symbol":"Right::handle",...}],
+//    "hint":"Several symbols match this name (overload, same name in different scopes). Repeat with one qualified symbol from candidates..."}
 ```
 
 ---

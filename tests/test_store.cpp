@@ -895,6 +895,119 @@ int run_store_tests() {
               "failed scan leaves no certified coverage (status 'failed' is not 'full')");
     }
 
+    // ===================================================================
+    // MCP-03/MCP-04: read_symbol_source — one symbol's body, selected by the
+    // composite identity and verified by hash, never by a timestamp
+    // ===================================================================
+    std::cout << "[symbol body retrieval (MCP-03/MCP-04)]\n";
+    {
+        std::string sym_root = (tmp / "symsrc").string();
+        fs::create_directories(sym_root);
+        repository::RepoInfo sym_repo = repository::get_or_create_repository(sym_root);
+        knowledge_store::KnowledgeStore sym_store;
+        check(sym_store.open(sym_repo.db_path), "symbol-source repo store opens");
+        const std::string sym_path = sym_root + "/two.cpp";
+        write_file(sym_path, "struct Left { int handle() { return 1; } };\n"
+                             "struct Right { int handle() { return 2; } };\n"
+                             "int standalone() { return 3; }\n");
+        indexer::index_file(sym_store, sym_path, sym_repo.repo_id);
+
+        // (1) A qualified identity selects exactly one region, and the body is the
+        //     slice of the same verified snapshot (IDX-03) — not a second read.
+        auto left = symbol_index::read_symbol_source(sym_store, sym_repo.repo_id, sym_path, "Left::handle");
+        check(left.ok && left.staleness == symbol_index::SymbolStaleness::none &&
+                  left.match_type == "exact_qualified" && left.scope == "Left",
+              "a qualified query resolves one region with its enclosing scope");
+        check(left.body.find("return 1") != std::string::npos &&
+                  left.body.find("Right") == std::string::npos &&
+                  left.body.find("standalone") == std::string::npos,
+              "the body is that symbol's line range, not the file");
+        check(left.ref.body_hash == content_hasher::compute_string_hash(left.body) &&
+                  left.ref.body_hash_verified,
+              "the reported hash is the hash of the returned slice (the identity's version)");
+        check(!left.ref.signature.empty(), "the recorded signature travels with the identity");
+
+        // (2) An ambiguous bare name lists candidates and resolves none.
+        auto amb = symbol_index::read_symbol_source(sym_store, sym_repo.repo_id, sym_path, "handle");
+        check(!amb.ok && amb.staleness == symbol_index::SymbolStaleness::ambiguous &&
+                  amb.candidates.size() == 2 && amb.body.empty(),
+              "two symbols sharing a bare name are never resolved by guessing");
+        // A type filter that every candidate satisfies ('function': both methods
+        // are functions) cannot invent uniqueness out of a real ambiguity. A type
+        // that filters ALL candidates out is a different state
+        // (symbol_not_indexed), checked with (3).
+        check(symbol_index::read_symbol_source(sym_store, sym_repo.repo_id, sym_path, "handle", "function")
+                  .staleness == symbol_index::SymbolStaleness::ambiguous,
+              "symbol_type filters candidates but cannot invent a unique match when two remain");
+        check(symbol_index::read_symbol_source(sym_store, sym_repo.repo_id, sym_path, "handle", "class")
+                  .staleness == symbol_index::SymbolStaleness::symbol_not_indexed,
+              "a type filter eliminating every candidate answers symbol_not_indexed, not a guessed match");
+
+        // (3) The three empty answers stay distinct; each names a different fix.
+        check(symbol_index::read_symbol_source(sym_store, sym_repo.repo_id, sym_path, "not_there")
+                  .staleness == symbol_index::SymbolStaleness::symbol_not_indexed,
+              "an indexed file without that symbol answers symbol_not_indexed");
+        check(symbol_index::read_symbol_source(sym_store, sym_repo.repo_id, sym_root + "/fresh.cpp", "x")
+                  .staleness == symbol_index::SymbolStaleness::file_not_indexed,
+              "an indexable type with no live record answers file_not_indexed");
+        write_file(sym_root + "/raw.unknownext", "not a program\n");
+        check(symbol_index::read_symbol_source(sym_store, sym_repo.repo_id,
+                                               sym_root + "/raw.unknownext", "x")
+                  .staleness == symbol_index::SymbolStaleness::file_unindexable,
+              "a type no parser owns answers file_not_indexable (re-indexing cannot help)");
+
+        auto live = symbol_index::inspect_file_index(sym_store, sym_repo.repo_id, sym_path);
+        check(live.has_live_record && live.indexable && live.language == "cpp",
+              "inspect_file_index reports the live record and its recorded language");
+        auto none_type = symbol_index::inspect_file_index(sym_store, sym_repo.repo_id,
+                                                          sym_root + "/raw.unknownext");
+        check(!none_type.has_live_record && !none_type.indexable,
+              "inspect_file_index separates 'no record' from 'nothing to index'");
+
+        // (4) Freshness is proven by hash (IDX-04): a superseded index refuses to
+        //     hand out line ranges that may no longer describe the bytes on disk.
+        write_file(sym_path, "struct Left { int handle() { return 7; } };\n");
+        auto stale = symbol_index::read_symbol_source(sym_store, sym_repo.repo_id, sym_path, "Left::handle");
+        check(!stale.ok && stale.staleness == symbol_index::SymbolStaleness::file_index_stale &&
+                  stale.body.empty(),
+              "an index no longer matching the bytes returns no body (no guessed slice)");
+        indexer::index_file(sym_store, sym_path, sym_repo.repo_id);
+        auto refreshed = symbol_index::read_symbol_source(sym_store, sym_repo.repo_id, sym_path, "Left::handle");
+        check(refreshed.ok && refreshed.body.find("return 7") != std::string::npos,
+              "after the re-index the same identity resolves against the current bytes");
+
+        // (5) A pre-SUM-01 row (empty stored body_hash) is measured from the verified
+        //     buffer for THIS answer and reported unverified: a read never writes
+        //     knowledge, and an unstored hash is never assumed valid (SUM-01).
+        must_execute(sym_store, "UPDATE symbols SET body_hash = '' WHERE file_id IN "
+                                "(SELECT file_id FROM files WHERE repo_id = ? AND path = ?)",
+                     {sym_repo.repo_id, sym_path});
+        auto legacy = symbol_index::read_symbol_source(sym_store, sym_repo.repo_id, sym_path, "Left::handle");
+        check(legacy.ok && !legacy.ref.body_hash.empty() && !legacy.ref.body_hash_verified,
+              "a legacy row's hash is measured for this answer, not claimed as stored");
+        check(legacy.ref.body_hash == content_hasher::compute_string_hash(legacy.body),
+              "the measured hash describes the returned slice exactly");
+        indexer::index_file(sym_store, sym_path, sym_repo.repo_id);
+        check(symbol_index::read_symbol_source(sym_store, sym_repo.repo_id, sym_path, "Left::handle")
+                  .ref.body_hash_verified,
+              "the next re-index stores the hash, turning the same claim into a verified one");
+
+        // (6) The repo-less region read (file_content answering a path-only call)
+        //     sees the same live inventory, and a tombstone never answers either.
+        auto by_path = symbol_index::list_file_symbol_regions_by_path(sym_store, sym_path);
+        auto scoped = symbol_index::list_file_symbol_regions(sym_store, sym_repo.repo_id, sym_path);
+        check(!by_path.empty() && by_path.size() == scoped.size() &&
+                  by_path.front().qualified_name == scoped.front().qualified_name,
+              "the repo-less region read returns the same identity inventory");
+        must_execute(sym_store, "UPDATE files SET is_deleted = 1 WHERE repo_id = ? AND path = ?",
+                     {sym_repo.repo_id, sym_path});
+        check(symbol_index::list_file_symbol_regions_by_path(sym_store, sym_path).empty(),
+              "a tombstoned record never answers a symbol query (IDX-02)");
+        check(symbol_index::read_symbol_source(sym_store, sym_repo.repo_id, sym_path, "Left::handle")
+                  .staleness == symbol_index::SymbolStaleness::file_not_indexed,
+              "a tombstoned file reads as file_not_indexed, not as a missing symbol");
+    }
+
     fs::remove_all(tmp);
     std::cout << (failures == 0 ? "\n[store tests] ALL PASSED\n" : "\n[store tests] " + std::to_string(failures) + " FAILURES\n");
     return failures;

@@ -27,7 +27,7 @@ Processa **un** messaggio JSON-RPC e ritorna la risposta serializzata (o stringa
    - `"initialize"` → result con `protocolVersion: "2024-11-05"`, `capabilities.tools.listChanged:false`, `serverInfo{name,version}`.
    - `"notifications/initialized"` / `"initialized"` → `""` (notifica).
    - `"ping"` → result `{}`.
-   - `"tools/list"` → result `{tools: [11 tool con inputSchema]}` via `tools::list_tools()`.
+   - `"tools/list"` → result `{tools: [12 tool con inputSchema]}` via `tools::list_tools()`.
    - `"tools/call"` → richiede `params.name`; passa `params.arguments` (default `{}`) a `tools::call_tool`; il ritorno del tool (già in forma MCP `{content,isError}`) diventa `result`. Il server aggiunge `structuredContent` (payload JSON completo) e, per non duplicare i byte, sposta i campi bulk (`content`) solo in `structuredContent`, lasciando nel text block i metadati con un marcatore `<field>_omitted`.
    - `"resources/list"` / `"resources/templates/list"` / `"resources/read"` → delegates to `resources::list/templates_list/read` (see the Resources layer below); `resource_error` becomes a JSON-RPC error (`-32602` params, `-32002` not found, `-32603` internal). In `resources/read` the error `data` carries the requested `uri`.
    - `"resources/subscribe"` → `make_error(-32002, "Resource subscriptions are not supported")` (per spec: a non-subscribable resource surfaces as not found).
@@ -85,7 +85,7 @@ Sei URI template statici: `repo://{repo_id}/file/{path}`, `repo://{repo_id}/summ
 Il layer tool è separato in quattro file:
 
 ### `src/server/tools.cpp` — router
-- `std::string list_tools()` → ritorna l'array JSON degli 11 tool con `name`, `description`, `inputSchema` (JSON Schema). Il contenuto è statico e deve restare allineato con il dispatch.
+- `std::string list_tools()` → ritorna l'array JSON dei 12 tool con `name`, `description`, `inputSchema` (JSON Schema). Il contenuto è statico e deve restare allineato con il dispatch.
 - `std::string call_tool(tool_name, arguments)`:
   1. Costruisce `KnowledgeStore store` e risolve il repository con `resolve_repo(arguments, store)` → `repo_id` (vuoto se non risolvibile).
   2. Se `repo_id` non vuoto: `repository::lookup_repository(repo_id)` → `RepoInfo repo`.
@@ -94,7 +94,8 @@ Il layer tool è separato in quattro file:
 
 ### `src/server/tools_internal.h` — contratto condiviso
 - `struct ToolContext { KnowledgeStore& store; const std::string& repo_id; const RepoInfo& repo; const json& arguments; }`.
-- Dichiarazioni degli helper condivisi e degli 10 handler (`handle_<tool>(const ToolContext&)`).
+- Dichiarazioni degli helper condivisi e degli 12 handler (`handle_<tool>(const ToolContext&)`).
+- `struct ReadMode { std::string mode; std::string decided_by; };` — risoluzione delle modalità progressive di lettura (MCP-03).
 
 ### `src/server/tools_support.cpp` — helper condivisi
 - `tool_result(json)` → `{"content":[{"type":"text","text":payload.dump()}],"isError":false}`; `tool_error(msg)` → stessa forma, `isError:true`.
@@ -102,9 +103,11 @@ Il layer tool è separato in quattro file:
 - `guarded_path(repo, file_path)`: assoluto diretto / relativo a `repo.root_path`; `weakly_canonical` (risolve `..`, non richiede esistenza); poi `path_utils::is_within_repository`; ritorna `""` se fuori confine.
 - `ensure_repo_indexed(store, repo_id, repo, gate_reason)`: self-healing repo-level (walk limitato, soglia 10.000 file; auto-index sotto soglia, hint `index` sopra).
 - `paginate_array(arr, arguments, result, prefix, default_limit)`: aggiunge `<prefix>_total/_returned/_truncated/_next_offset` solo quando il paging si applica.
+- `resolve_read_mode(arguments, allowed, default_mode, range_mode)` (MCP-03): regola uniforme di selezione del livello (esplicito → range ⇒ `range_mode` → `default_mode`), ritorna `ReadMode` con `decided_by`.
+- `output_byte_cap()` (MCP-03): cap su stdout/file/simbolo letto da `AI_TOOLS_FILE_CONTENT_MAX_BYTES` (default 262144, 256 KiB; <=0 disabilita).
 
 ### `src/server/tools_query.cpp` — handler di sola lettura
-`handle_repository_search`, `handle_symbol_search`, `handle_file_content`, `handle_dependency_graph`, `handle_file_tree`, `handle_code_analysis` (vedi [05-tools.md](05-tools.md) per input/output).
+`handle_repository_search`, `handle_symbol_search`, `handle_file_content`, `handle_symbol_source`, `handle_dependency_graph`, `handle_file_tree`, `handle_code_analysis` (vedi [05-tools.md](05-tools.md) per input/output).
 
 ### `src/server/tools_actions.cpp` — handler con effetti
 `handle_summary`, `handle_symbol_summary`, `handle_index`, `handle_edit`, `handle_execute`.
@@ -394,8 +397,22 @@ Per `symbol_search` risolve una sola tier, in ordine: `qualified_name` esatto, n
 ### `list_file_symbol_regions(store, repo_id, file_path)` (SUM-01)
 Regioni live dei simboli di un file (Ordinamento `s.start_line, s.symbol_id`; file non tombstoned) → vettore di `SymbolRegion{file_id, file_path, name, qualified_name, symbol_type, scope, start_line, end_line, has_body_hash, body_hash, file_content_hash}`. È la base dell'inventario per simbolo: la scelta se un riassunto è valido vive in `summary_store`, non qui.
 
+### `list_file_symbol_regions_by_path(store, file_path)` (MCP-03)
+Overload senza `repo_id` (risoluzione file per percorso assoluto in fallback cross-repo): condivide la stessa proiezione SQL `kRegionColumns` e le stesse regole di filtraggio (`is_deleted=0`) di `list_file_symbol_regions`.
+
 ### `find_symbol_regions(store, repo_id, file_path, query, symbol_type="")` (SUM-01)
 Match per identità del simbolo, mai per pattern SQL (PAR-03): prima match **esatto** su `qualified_name` (vince sempre, anche con la query vuota); altrimenti match sul nome bare. Più simboli che rispondono → il chiamante deve disambiguare (`ambiguous_symbol`, candidati); match esatto qualificato → un solo candidato. Nessuna Guessing LIKE.
+
+### `inspect_file_index(store, repo_id, file_path)` (MCP-03 / MCP-04)
+Ritorna `SymbolFileIndex{has_live_record, indexable, language}`. Distingue chiaramente il caso di file senza record indicizzato ma con estensione parserizzabile da quello con estensione non supportata da alcun parser (`file_unindexable`), permettendo a `symbol_source` e agli altri tool di dare un hint appropriato.
+
+### `read_symbol_source(store, repo_id, file_path, query, symbol_type="")` (MCP-03 / MCP-04)
+Ritorna `SymbolSource{ok, staleness, match_type, name, scope, ref, body, candidates}`:
+- `SymbolRef{file_path, qualified_name, symbol_type, start_line, end_line, body_hash, body_hash_verified, signature}` definisce l'identità stabile (chiave composta) del simbolo e la sua versione.
+- Estrae il corpo del simbolo con budget rigido di 1 lettura disco: legge il file una volta (`detail::read_file_content`), ne calcola l'hash SHA-256 e lo confronta con `file_content_hash` memorizzato (IDX-03/IDX-04). Se non combacia, rifiuta la lettura con `staleness = file_index_stale` (nessuna riga indovinata). Se combacia, effettua lo slice delle sole righe `start_line..end_line` dallo stesso buffer in memoria.
+- Ambiguità su nome bare senza match qualificato univoco → `staleness = ambiguous` con `candidates` popolati (mai scelta casuale).
+- File senza record o non indicizzabile → `file_not_indexed` o `file_unindexable`.
+- Righe pre-SUM-01 (senza `body_hash` persistito nel DB): l'hash viene calcolato live per la risposta ma accompagnato da `body_hash_verified: false`, diventando verificato solo al successivo re-index.
 
 ---
 

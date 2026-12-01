@@ -48,7 +48,7 @@ const json& tool_schemas() {
         },
         {
             "name": "symbol_search",
-            "description": "Search indexed symbols by name: exact qualified_name first, then exact bare name, then substring of either. Returns only the strongest matching tier and reports match_mode; substring results are approximate leads, not an identity claim. symbol_type filters candidates. With repo_id it also returns name-based call-graph callers; semantic overload resolution is not provided. Without repo_id, results are scoped to MCP workspace roots, or all registered repositories when no roots were announced. Only declared arguments are accepted.",
+            "description": "Search indexed symbols by name: exact qualified_name first, then exact bare name, then substring of either. Returns only the strongest matching tier and reports match_mode; the qualified spelling shown in the results is the exact `symbol` argument accepted by `symbol_summary` and `symbol_source` to target that symbol unambiguously; substring results are approximate leads, not an identity claim. symbol_type filters candidates. With repo_id it also returns name-based call-graph callers; semantic overload resolution is not provided. Without repo_id, results are scoped to MCP workspace roots, or all registered repositories when no roots were announced. Only declared arguments are accepted.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -64,17 +64,36 @@ const json& tool_schemas() {
         },
         {
             "name": "file_content",
-            "description": "Inspect + read a file: metadata, language, content hash, indexed symbols, cached semantic summary, index status, and content (optional 1-based line range). Use line ranges to limit output. Stale or never-indexed files are re-parsed automatically (self-healing); normally no explicit index call is needed. When the re-parse supersedes a different version, the files derived from it (include/import dependents, transitively) are invalidated in the same step and reported as dependents_invalidated.",
+            "description": "Inspect + read a file at the level you ask for. mode values: 'outline' (DEFAULT: metadata, indexed symbols with their stable identity (qualified name, type, lines, body hash) and each symbol summary's state, WITHOUT any file or symbol text), 'metadata' (only path/language/size/hash/index status), 'signature' (identity plus declared signature per symbol), 'summary' (cached semantic summary text for the file and its symbols, with state and provenance), 'source' (file text: the requested line range, or the whole file when no range is given, which is reported with a hint), 'full' (everything at once, explicit opt-in). An explicit mode always wins; a line range without mode implies 'source', so a ranged call behaves exactly as before. Stale or never-indexed files are re-parsed automatically (self-healing); normally no explicit index call is needed. When the re-parse supersedes a different version, the files derived from it (include/import dependents, transitively) are invalidated in the same step and reported as dependents_invalidated. To read exactly one symbol's body, use symbol_source instead of a range. Only declared arguments are accepted.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "file_path": {"type": "string", "description": "Path to the file (absolute, or relative to repo root)"},
                     "repo_id": {"type": "string", "description": "Repository ID (optional; resolved from path, workspace roots, or cwd when omitted)"},
                     "path": {"type": "string", "description": "Repository root used to resolve the target repository when repo_id is omitted."},
-                    "start_line": {"type": "integer", "description": "First line to return (1-based, optional)"},
-                    "end_line": {"type": "integer", "description": "Last line to return (1-based inclusive, optional)"}
+                    "mode": {"type": "string", "enum": ["outline", "metadata", "signature", "summary", "source", "full"], "description": "Retrieval level. Default 'outline' (no file text). A line range without mode implies 'source'. 'full' opts back into metadata+symbols+summary+content in one call."},
+                    "start_line": {"type": "integer", "description": "First line to return (1-based, optional; implies mode 'source' when mode is omitted)"},
+                    "end_line": {"type": "integer", "description": "Last line to return (1-based inclusive, optional; implies mode 'source' when mode is omitted)"},
+                    "limit": {"type": "integer", "description": "Max symbols/summaries listed per array (default 50)"},
+                    "offset": {"type": "integer", "description": "Result offset for paginating the symbol inventory"}
                 },
                 "required": ["file_path"]
+            }
+        },
+        {
+            "name": "symbol_source",
+            "description": "Read the source of EXACTLY ONE symbol: its body (mode 'source', default) or only its identity and signature (mode 'metadata'), selected by the stable composite identity file_path + qualified_name + symbol_type (MCP-04). symbol is the qualified name from the index (C++/CUDA 'ns::Class::method', Python 'Class.method'), or the bare name when it is unambiguous; symbol_type narrows an otherwise ambiguous match. An ambiguous query (overload, same name in two scopes) is refused with candidates listed, never resolved by guessing. The body is verified by hash, never by timestamp: the file's stored content hash must match the bytes on disk, and body_hash / body_hash_verified say whether the returned region still matches what the index derived (a body_hash of a pre-SUM-01 row is measured but reported body_hash_verified:false). Staleness is explicit and never an empty result: stale_file_index (re-index the file), symbol_not_indexed (pick a symbol from available_symbols), file_not_indexed (re-index), ambiguous_symbol (pick a candidate). Per-file tool: it self-heals a stale file (propagating to dependents, DEP-03, reported as dependents_invalidated) and needs no repository coverage certification. Only declared arguments are accepted.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo_id": {"type": "string", "description": "Repository ID"},
+                    "file_path": {"type": "string", "description": "Path to the file (absolute, or relative to repo root)"},
+                    "path": {"type": "string", "description": "Repository root used to resolve the target repository when repo_id is omitted."},
+                    "symbol": {"type": "string", "description": "Qualified name (preferred) or bare name when unambiguous"},
+                    "symbol_type": {"type": "string", "enum": ["class", "function", "async_function", "namespace", "enum", "struct", "union", "typedef", "using", "variable", "decorator", "kernel", "device_function", "host_function"], "description": "Filter candidates by parser symbol type (disambiguates overloads/same-name matches)."},
+                    "mode": {"type": "string", "enum": ["source", "metadata"], "description": "'source' (default) returns the symbol's body; 'metadata' returns only identity, signature and line range."}
+                },
+                "required": ["repo_id", "file_path", "symbol"]
             }
         },
         {
@@ -251,6 +270,7 @@ std::string call_tool(const std::string& tool_name, const json& arguments) {
     if (tool_name == "repository_search") return handle_repository_search(ctx);
     if (tool_name == "symbol_search") return handle_symbol_search(ctx);
     if (tool_name == "file_content") return handle_file_content(ctx);
+    if (tool_name == "symbol_source") return handle_symbol_source(ctx);
     if (tool_name == "dependency_graph") return handle_dependency_graph(ctx);
     if (tool_name == "file_tree") return handle_file_tree(ctx);
     if (tool_name == "code_analysis") return handle_code_analysis(ctx);

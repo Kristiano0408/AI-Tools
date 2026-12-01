@@ -259,14 +259,14 @@ URI scheme (`repo://` custom scheme; `file://` accepted only for paths inside a 
 ### `file_tree(path, repo_id?, max_depth?)`
 Returns the directory structure as a nested JSON tree. Skips `.git`, `build`, `node_modules`, `__pycache__`. Configurable depth limit.
 
-### `file_content(file_path, repo_id?, start_line?, end_line?)`
-`inspect()` + `read()`: path, language, file type, size, line count, content hash, symbols (name, type, signature, location, scope), cached semantic summary, and index status (`fresh`/`stale`). Optional 1-based line range; invalid ranges are rejected. Prefers cached data; reports staleness instead of silently re-indexing.
+### `file_content(file_path, repo_id?, path?, mode?, start_line?, end_line?, limit?, offset?)`
+`inspect()` + progressive reading (MCP-03 / MCP-04): `mode` defaults to `outline` (metadata, indexed symbols with their stable composite identity, line ranges, and body hashes, plus summary states, without returning file text). Other modes: `metadata` (minimal file info), `signature` (symbol identity + declared signatures), `summary` (includes file and symbol semantic summary text), `source` (file text or line range; implied when `start_line`/`end_line` are passed without mode), `full` (all information in one call). Output is capped by `AI_TOOLS_FILE_CONTENT_MAX_BYTES` (default 256 KiB) with `content_truncated`, total bytes, and resumable line hints. Symbols and summary states support pagination (`limit`/`offset`) with `<array>_total/_returned/_truncated/_next_offset`. Self-healing: stale or unindexed files are re-indexed automatically and invalidated dependents are reported (`dependents_invalidated`).
 
-### `repository_search(query, repo_id?, scope?, file_type?)`
+### `repository_search(query, repo_id?, scope?, file_type?, symbol_type?, limit?, offset?)`
 Searches the repository index for files (path match) and symbols. Optional scope: directory subtree and file-type filter. Returns path, language, line count, symbol context.
 
-### `symbol_search(name, repo_id?, symbol_type?)`
-Searches indexed symbols across one or all registered repositories. Returns signature, file, line range, and scope.
+### `symbol_search(name, repo_id?, symbol_type?, limit?, offset?)`
+Searches indexed symbols across one or all registered repositories with strongest-match tiers (`exact_qualified`, `exact_name`, `substring`). The qualified name shown in results is the exact `symbol` argument for `symbol_summary` and `symbol_source`. Returns signature, file, line range, and callers.
 
 ### `dependency_graph(file_path? | symbol?, repo_id?, direction?, depth?)`
 Analyzes dependencies for files or symbols. `direction`: `in` (what depends on target / callers), `out` (what target depends on / callees), `both`. `depth`: 1 = direct, >1 = transitive BFS. Include/import edges are resolved to real repository paths so reverse lookups work. With `symbol`, returns call-graph callers/callees extracted from AST call edges. `symbol_search` also reports callers. Uses the persisted dependency graph.
@@ -285,6 +285,9 @@ Reads a valid cached summary (validated against the current content hash) or sto
 
 ### `symbol_summary(repo_id, file_path?, symbol?, symbol_type?, write?, model_version?, prompt_version?, limit?, offset?)`
 Per-symbol semantic summaries (function/class level). Modes: `file_path + symbol + write` stores a summary for that symbol; `file_path + symbol` reads it; `file_path` alone lists the file's symbols with each symbol's summary state (`valid`/`stale`/`none`); without `file_path` lists the repository's stored symbol summaries (through the coverage gate). Symbol names are qualified with the language separator (`indexer::index_file`, `Config.save`); an ambiguous bare name returns `status:"ambiguous_symbol"` with `candidates[]` instead of guessing. A summary is served only while the stored **body hash** still matches the live symbol body: `stale_symbol_body` carries the symbol's live line range to regenerate it, `stale_file_index` says to re-index the file — a missing, stale, or ambiguous summary is never an empty answer that looks like the others.
+
+### `symbol_source(repo_id, file_path, symbol, symbol_type?, mode?, path?)`
+Reads the source of **exactly one symbol** (its implementation body with `mode: "source"`, default; or identity and signature only with `mode: "metadata"`), addressed by the stable composite identity `file_path + qualified_name + symbol_type` (MCP-04). Verified by content hash against disk (IDX-03/IDX-04), never by timestamp: reads the file once and slices lines from the verified buffer. Ambiguous bare names return `status: "ambiguous_symbol"` with `candidates[]` instead of guessing. Distinguishes `symbol_not_indexed` (with `available_symbols[]`), `file_not_indexed`, `file_unindexable`, and `file_index_stale`. Automatic per-file self-healing with dependent invalidation report (`dependents_invalidated`, DEP-03). Subject to the same `AI_TOOLS_FILE_CONTENT_MAX_BYTES` cap as `file_content`.
 
 ### `code_analysis(file_path, repo_id?)`
 Line statistics (code/comment/blank) plus symbol-type counts from the index.
@@ -537,8 +540,10 @@ Tools also auto-resolve the repository from a `path` argument, the working
 directory, or the single registered repository — `repo_id` is optional for
 everything except `execute` (which requires it for the security boundary).
 
-Recommended agent flow: `index` (first use) → `file_tree` / `repository_search`
-→ `file_content` → `summary` (write after first read) → cached reuse.
+Recommended agent flow: `index` (first use) → `file_tree` / `repository_search` / `symbol_search`
+→ `file_content` (mode `outline` for structure) → `symbol_summary` (read cached summary)
+→ `symbol_source` (read single function/method body when needed, avoiding whole-file token consumption)
+→ `summary` (write/cache semantic knowledge).
 
 ### Test
 ```bash

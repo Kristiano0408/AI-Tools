@@ -1,4 +1,11 @@
 #include "engine/symbol_index.h"
+
+#include "engine/content_hasher.h"
+#include "engine/parser.h"
+#include "utils/file_utils.h"
+#include "utils/path_utils.h"
+#include "utils/perf_metrics.h"
+
 #include <sstream>
 
 namespace symbol_index {
@@ -30,6 +37,44 @@ SymbolRegion to_region(const std::vector<std::string>& row) {
 
 } // namespace
 
+SymbolFileIndex inspect_file_index(knowledge_store::KnowledgeStore& store, const std::string& repo_id,
+                                   const std::string& file_path) {
+    SymbolFileIndex info;
+    if (repo_id.empty()) {
+        // No repository resolved: nothing can be said about its index, and a
+        // per-symbol tool requires one (the MCP layer refuses the call first).
+        info.indexable = false;
+        return info;
+    }
+
+    // The recorded language answers both questions at once. A live row exists only
+    // for a file the index actually parsed, and only for an indexable extension:
+    // index_snapshot() skips unsupported types before reading them, so a file with
+    // no row and an unsupported extension is 'not part of the index', while a file
+    // with a supported extension and no row is simply not indexed yet.
+    auto rows = store.query(
+        "SELECT language FROM files WHERE repo_id = ? AND path = ? AND is_deleted = 0 "
+        "ORDER BY last_indexed_at DESC LIMIT 1",
+        repo_id, file_path);
+    if (store.last_query_failed()) {
+        // DB-01: a failed read cannot certify either answer.
+        info.indexable = false;
+        return info;
+    }
+    if (!rows.empty() && !rows[0].empty()) {
+        info.has_live_record = true;
+        info.language = rows[0][0];
+        return info;
+    }
+
+    const std::string language = parser::get_language_from_extension(path_utils::get_extension(file_path));
+    if (language == "unknown") {
+        info.indexable = false; // no parser owns this file: there is no record to look for
+        return info;
+    }
+    return info; // indexable and currently unindexed: re-indexing is the fix
+}
+
 std::vector<SymbolRegion> list_file_symbol_regions(knowledge_store::KnowledgeStore& store,
                                                    const std::string& repo_id,
                                                    const std::string& file_path) {
@@ -38,6 +83,21 @@ std::vector<SymbolRegion> list_file_symbol_regions(knowledge_store::KnowledgeSto
         std::string(kRegionColumns) +
         "WHERE f.repo_id = ? AND f.path = ? AND f.is_deleted = 0 ORDER BY s.start_line, s.symbol_id",
         repo_id, file_path);
+    if (store.last_query_failed()) return out; // DB-01: a failed read is not 'no symbols'
+    for (const auto& row : rows) out.push_back(to_region(row));
+    return out;
+}
+
+// Fallback for a caller that resolved no repository (file_content answering a
+// path-only call): the same live-symbol read keyed on the path alone, exactly as
+// the query this replaces always did. A tombstoned record still never answers.
+std::vector<SymbolRegion> list_file_symbol_regions_by_path(knowledge_store::KnowledgeStore& store,
+                                                            const std::string& file_path) {
+    std::vector<SymbolRegion> out;
+    auto rows = store.query(
+        std::string(kRegionColumns) +
+        "WHERE f.path = ? AND f.is_deleted = 0 ORDER BY s.start_line, s.symbol_id",
+        file_path);
     if (store.last_query_failed()) return out; // DB-01: a failed read is not 'no symbols'
     for (const auto& row : rows) out.push_back(to_region(row));
     return out;
@@ -187,6 +247,115 @@ std::vector<std::string> format_symbol_details(const std::vector<SymbolRegion>& 
         results.push_back(oss.str());
     }
     return results;
+}
+
+SymbolRef symbol_ref_from_region(const SymbolRegion& region) {
+    SymbolRef ref;
+    ref.file_path = region.file_path;
+    ref.qualified_name = region.qualified_name;
+    ref.symbol_type = region.symbol_type;
+    ref.start_line = region.start_line;
+    ref.end_line = region.end_line;
+    ref.body_hash = region.body_hash;
+    ref.body_hash_verified = region.has_body_hash;
+    ref.signature = region.signature;
+    return ref;
+}
+
+// MCP-03/MCP-04: the body of one symbol, selected by the composite identity and
+// verified exactly the way a symbol summary is (summary_store::live_body_hash
+// applies the same policy on the summary side): freshness is proven by the hash,
+// never presumed from a timestamp (IDX-04), and every derived artifact — the
+// whole-file hash, the body slice, the body hash — comes from ONE buffer read
+// once (IDX-03). Order matters here for that reason: read the file a single
+// time, hash THAT buffer, compare it with the record's content_hash, and only
+// then slice the body out of the same buffer. Hashing the file separately and
+// reading it again would reopen the window IDX-03 closed.
+//
+// The body is the file's own text for `start_line..end_line`, verbatim. For a
+// member function declared inside a class body the receiver is on the class's
+// declaration, not inside the symbol's own region, so the returned text may
+// legitimately not contain the qualified spelling the query used — the envelope
+// reports the identity that was matched (`qualified_name`) instead of rewriting
+// the source text to look like the query.
+SymbolSource read_symbol_source(knowledge_store::KnowledgeStore& store, const std::string& repo_id,
+                                const std::string& file_path, const std::string& query,
+                                const std::string& symbol_type) {
+    PERF_SCOPE("symbol_index.read_symbol_source");
+    SymbolSource out;
+
+    auto matches = find_symbol_regions(store, repo_id, file_path, query, symbol_type);
+    const bool read_failed = store.last_query_failed();
+
+    if (matches.size() > 1) {
+        // Overloads, homonyms in two scopes, or a bare name used by several
+        // classes: the caller chooses from the candidates. Picking one would be
+        // exactly the LIKE-guess PAR-03 refuses (and symbol_summary already
+        // answers the same way, so the two tools cannot disagree).
+        out.staleness = SymbolStaleness::ambiguous;
+        out.candidates = matches;
+        return out;
+    }
+    if (matches.empty()) {
+        // Three situations with three different fixes, plus a failed read that is
+        // none of them: the file's type is outside the index (nothing to look for,
+        // and re-indexing cannot help); indexable but not indexed yet (re-index it);
+        // indexed but holding no symbol with that name (choose another symbol).
+        if (read_failed) {
+            out.staleness = SymbolStaleness::read_failed;
+            return out;
+        }
+        const SymbolFileIndex index = inspect_file_index(store, repo_id, file_path);
+        if (!index.has_live_record && !index.indexable) {
+            out.staleness = SymbolStaleness::file_unindexable;
+            return out;
+        }
+        if (!index.has_live_record) {
+            out.staleness = SymbolStaleness::file_not_indexed;
+            return out;
+        }
+        out.staleness = SymbolStaleness::symbol_not_indexed;
+        return out;
+    }
+
+    const SymbolRegion& region = matches[0];
+    out.match_type = (!query.empty() && region.qualified_name == query) ? "exact_qualified" : "exact_name";
+    out.name = region.name;
+    out.scope = region.scope;
+    out.ref = symbol_ref_from_region(region);
+
+    std::string content;
+    if (!parser::detail::read_file_content(file_path, content)) {
+        out.staleness = SymbolStaleness::read_failed;
+        return out;
+    }
+    const std::string live_hash = content_hasher::compute_string_hash(content);
+    if (!region.file_content_hash.empty() && region.file_content_hash != live_hash) {
+        // The file's index is superseded: its stored line ranges may no longer be
+        // the symbols' regions, so nothing is sliced and nothing is guessed.
+        out.staleness = SymbolStaleness::file_index_stale;
+        return out;
+    }
+
+    out.body = file_utils::slice_lines(content, static_cast<int>(region.start_line),
+                                       static_cast<int>(region.end_line));
+    if (region.has_body_hash) {
+        // The stored hash already binds this region to the bytes just verified,
+        // because index_snapshot wrote both from the same snapshot.
+        out.ref.body_hash = region.body_hash;
+        out.ref.body_hash_verified = true;
+    } else {
+        // Pre-SUM-01 row: the hash is measured from the same verified buffer, so
+        // it is trustworthy for this answer but NOT written back (a read-only
+        // tool never invents persisted knowledge). The next re-index fills the
+        // column, mirroring SUM-01's rule that a missing body_hash means
+        // 'not yet stored', never 'invalid'.
+        out.ref.body_hash = content_hasher::compute_string_hash(out.body);
+        out.ref.body_hash_verified = false;
+    }
+    out.ok = true;
+    out.staleness = SymbolStaleness::none;
+    return out;
 }
 
 }

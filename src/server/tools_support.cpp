@@ -10,6 +10,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <map>
@@ -277,7 +279,12 @@ std::vector<std::string> honored_arguments_for(const std::string& tool_name) {
     static const std::map<std::string, std::vector<std::string>> honored = {
         {"repository_search", {"query", "scope", "file_type", "symbol_type", "limit", "offset"}},
         {"symbol_search", {"name", "symbol_type", "limit", "offset"}},
-        {"file_content", {"file_path", "start_line", "end_line"}},
+        // MCP-03: `mode` is the retrieval level, `limit`/`offset` paginate the
+        // symbol inventory that the cheap levels return instead of the file body.
+        {"file_content", {"file_path", "start_line", "end_line", "mode", "limit", "offset"}},
+        // MCP-04: file_path + symbol (+ symbol_type) is the documented composite
+        // identity; `mode` selects identity-only vs. identity+body.
+        {"symbol_source", {"file_path", "symbol", "symbol_type", "mode"}},
         {"dependency_graph", {"file_path", "symbol", "direction", "depth", "limit", "offset"}},
         {"summary", {"file_path", "write", "model_version", "prompt_version"}},
         {"symbol_summary", {"file_path", "symbol", "symbol_type", "write", "model_version",
@@ -471,6 +478,56 @@ std::string validate_arguments(const std::string& tool_name, const json& argumen
     }
 
     return "";
+}
+
+// ---- progressive retrieval modes (MCP-03) ----
+
+// Decide which declared level answers one read call, with the rule that caused
+// it. An out-of-domain `mode` never reaches here: validate_arguments() rejects it
+// against the tool's enum first, so a wrong level is an error naming the accepted
+// ones rather than a silent fall-back to an expensive one.
+ReadMode resolve_read_mode(const json& arguments, const std::vector<std::string>& allowed,
+                          const std::string& default_mode, const std::string& range_mode) {
+    auto one_of = [&](const std::string& candidate) {
+        return std::find(allowed.begin(), allowed.end(), candidate) != allowed.end();
+    };
+
+    ReadMode decided;
+    if (arguments.contains("mode")) {
+        const std::string requested = arguments["mode"].get<std::string>();
+        if (one_of(requested)) {
+            decided.mode = requested;
+            decided.decided_by = "explicit";
+            return decided;
+        }
+    }
+    // No explicit level: a requested line range is itself a statement of intent —
+    // the caller wants that text. Held as the second rule (not folded into the
+    // default) so a ranged call written before modes existed keeps returning
+    // exactly what it used to, and the envelope can say which rule applied.
+    const bool ranged = arguments.contains("start_line") || arguments.contains("end_line");
+    if (ranged && one_of(range_mode)) {
+        decided.mode = range_mode;
+        decided.decided_by = "line_range";
+        return decided;
+    }
+    decided.mode = default_mode;
+    decided.decided_by = "default";
+    return decided;
+}
+
+// Byte cap for a tool's `content` field (MCP-03). Mirrors SEC-01's rule that a
+// guard an agent can weaken is not a guard: only the environment sets it.
+int64_t output_byte_cap() {
+    constexpr int64_t kDefaultCap = 262144; // 256 KiB of source text
+    const char* raw = std::getenv("AI_TOOLS_FILE_CONTENT_MAX_BYTES");
+    if (!raw || !*raw) return kDefaultCap;
+    errno = 0;
+    char* end = nullptr;
+    const long long value = std::strtoll(raw, &end, 10);
+    if (errno != 0 || end == raw) return kDefaultCap; // unparsable: keep the operator's default
+    if (value <= 0) return -1;                        // explicitly disabled
+    return value;
 }
 
 // ---- self-healing index gate ----

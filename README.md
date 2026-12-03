@@ -569,4 +569,4 @@ cd build && ctest --output-on-failure   # or: ./run_tests
 4. **Build-system integration**: Makefile/CMake dependency analysis is regex-based, not semantic.
 5. **Large repositories**: Repositories with >50,000 files may have slower initial indexing. Incremental updates remain fast.
 6. **Non-UTF8 files**: Binary detection handles most cases, but exotic encodings may fall back to regex parsing.
-7. **Call graph resolution**: Symbol call edges are name-based (AST `call` nodes), not semantically resolved. Overloaded or shadowed callees are matched by name; virtual dispatch and function pointers are not resolved.
+7. **Call graph resolution (PAR-02/PAR-03)**: Query-time resolution uses live indexed declarations for C/C++/CUDA receivers, implicit `this`, declared bases and arity narrowing. Matching tiers are labelled and short-circuit; substring is a named last resort. Ambiguity returns full candidate identities instead of guessing. Python/regex remain spelling-only. Argument-type overload selection, `auto`/typedef/template deduction, function pointers, indirect calls and dispatch beyond declared bases remain unresolved; the MCP response reports these limitations.

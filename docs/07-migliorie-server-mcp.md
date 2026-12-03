@@ -31,17 +31,21 @@ Priorità: **P1 =blocks Autonomous agent use**, P2 = degrado/quality-of-life, P3
 
 **Problema.** Dopo un edit marcio, `file_content` mostrava simboli top-level inventati (`probe_file` a riga 252, `query` a 259, `size` ×2): call-site promossi a simboli perché il parser tree-sitter incontra codice sintatticamente rotto. `index_status: "fresh"` dava falsa fiducia.
 
+**Stato (PAR-03, parziale).** Il parser non emette dichiarazioni o basi da un sottoalbero con `ERROR`/`MISSING`; i call-site restano spelling-only e non vengono promossi a risoluzioni dichiarate. Diagnostica dettagliata `parse_diagnostics` e `index_partial` restano aperti.
+
 **Modifiche proposte.**
-- [ ] Esporre i flag `ERROR`/`MISSING` dei tree-sitter node della parse nel campo `index_status` o in un nuovo `parse_diagnostics` (lista node in errore con riga).
-- [ ] Non esporre simboli derivati da sottoscheletri con errore; marcare il file `index_partial` con motivo.
+- [ ] Esporre i flag `ERROR`/`MISSING` in `parse_diagnostics` con riga.
+- [x] Non derivare tipi o basi da sottoscheletri con errore.
 
 ## P2 — Scope dei simboli privati in anonymous namespace
 
 **Problema.** Simboli in `namespace {}` interno a `namespace summary_store` producono qualificazioni malformate: `summary_store::::Probe` (doppio separatore vuoto per lo scope anonimo) e `symbol_type: namespace` con `name: ""`. Difficili da usare come input `symbol` in `symbol_summary`.
 
+**Stato (PAR-03, minimo).** Scope anonimo serializzato con marker deterministico `<unnamed>` (es. `summary_store::<unnamed>::Probe`); il matching non collassa più sullo scope globale.
+
 **Modifiche proposte.**
-- [ ] Nomenclatura deterministica per scope anonimi, p. es. `summary_store::<anon>::Probe`.
-- [ ] Nei candidati di ambiguità (overload / match multipli), usare `<anon>` invece di stringa vuota.
+- [x] Nomenclatura deterministica per scope anonimi.
+- [x] I candidati usano lo stesso marker nello scope qualificato.
 
 ## P2 — Paginazione incoerente
 

@@ -285,7 +285,7 @@ std::vector<std::string> honored_arguments_for(const std::string& tool_name) {
         // MCP-04: file_path + symbol (+ symbol_type) is the documented composite
         // identity; `mode` selects identity-only vs. identity+body.
         {"symbol_source", {"file_path", "symbol", "symbol_type", "mode"}},
-        {"dependency_graph", {"file_path", "symbol", "direction", "depth", "limit", "offset"}},
+        {"dependency_graph", {"file_path", "symbol", "direction", "depth", "include_edges", "limit", "offset"}},
         {"summary", {"file_path", "write", "model_version", "prompt_version"}},
         {"symbol_summary", {"file_path", "symbol", "symbol_type", "write", "model_version",
                             "prompt_version", "limit", "offset"}},

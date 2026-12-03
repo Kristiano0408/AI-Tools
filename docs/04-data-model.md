@@ -57,6 +57,10 @@ is_exported    INTEGER DEFAULT 0         -- non ancora popolato (limitazione not
 content_hash_at_index TEXT               -- hash del file quando il simbolo è stato estratto
 qualified_name TEXT                      -- SUM-01: nome qualificato (scope + separatore + name)
 body_hash  TEXT                          -- SUM-01: SHA-256 delle righe start_line..end_line
+declared_type TEXT                       -- PAR-03: tipo dichiarato di variable/parameter/field
+base_types TEXT                          -- PAR-03: basi dichiarate class/struct, serializzate con '|'
+aliases_to TEXT                          -- PAR-03: testo typedef/using, non seguito dal resolver
+arity INTEGER                            -- PAR-03: parametri dichiarati; NULL/-1 = ignoto/variadico
 ```
 
 > **SUM-01 — identità del simbolo.** `qualified_name` è la chiave stabile del simbolo per la conoscenza per-symbol: separatore `::` per C++/CUDA, `.` per Python (come nei parser); `scope` vuoto → nome nudo. `body_hash` è l'hash del *corpo del simbolo* (slice `start_line..end_line` dello stesso snapshot da cui il simbolo è stato estratto, IDX-03), non del file: due funzioni nello stesso file hanno hash indipendenti. `symbol_id` AUTOINCREMENT non è un'identità affidabile (viene ricreato a ogni re-indicizzazione), quindi la conoscenza per-symbol non vi si aggancia mai.
@@ -68,13 +72,21 @@ repo_id       INTEGER NOT NULL
 source_path   TEXT NOT NULL              -- file che dipende / che chiama
 target_path   TEXT NOT NULL              -- file dipeso (per 'call': lo stesso file)
 source_symbol TEXT                       -- per 'call': caller qualificato (es. "indexer::index_file")
-target_symbol TEXT                       -- per 'call': callee (es. "compute_file_hash")
+target_symbol TEXT                       -- per 'call': coda bare del callee (es. "compute_file_hash")
 dep_type      TEXT                       -- 'include' | 'import' | 'call'
 dep_direction TEXT                       -- 'out'
+target_qualified_symbol TEXT             -- PAR-02: callee come scritto nel call site ("objectA.execute", "ns::func")
+receiver_symbol TEXT                     -- PAR-02: receiver della member call ("objectA", "this", "self"); NULL per call dirette e edge legacy
+call_kind     TEXT                       -- PAR-02: 'direct' | 'method'; NULL quando il parser non lo registra
+call_line     INTEGER                    -- PAR-03: riga call-site; NULL = legacy
+arg_count     INTEGER                    -- PAR-03: arità scritta; NULL = legacy, -1 = non filtrabile
+receiver_kind TEXT                       -- PAR-03: named | this | expression; NULL = legacy
 ```
 Regola di lettura:
 - edge **file-level**: `dep_type IN ('include','import')` — `get_dependencies`/`get_dependents` escludono `'call'`.
-- edge **symbol-level (call graph)**: `dep_type = 'call'` — interrogati da `get_callers`/`get_callees` su `source_symbol`/`target_symbol`.
+- edge **symbol-level (call graph)**: `dep_type = 'call'` — interrogati da `get_callers`/`get_callees` su `source_symbol`/`target_symbol`, con il tier esatto PAR-02 su `target_qualified_symbol`.
+
+> **PAR-02/PAR-03.** I fatti persistiti sono sintattici e single-file; nessuna risoluzione cross-file viene memorizzata. Le colonne aggiunte dopo PAR-02/PAR-03 non sono backfillate: NULL significa fatto non registrato, mai un valore inventato. Il resolver legge solo simboli live e assegna stati a query-time. Migrazione PAR-02: `target_qualified_symbol = target_symbol`, receiver NULL; migrazione PAR-03: `call_line`/`arg_count`/`receiver_kind` restano NULL.
 
 ### `summaries`
 ```sql
@@ -150,6 +162,11 @@ idx_deps_target            (repo_id, target_path)
 idx_deps_type              (repo_id, dep_type)
 idx_deps_source_symbol     (repo_id, source_symbol)
 idx_deps_target_symbol     (repo_id, target_symbol)
+idx_deps_target_qualified  (repo_id, target_qualified_symbol)   -- tier esatto PAR-02
+idx_deps_call_source       (repo_id, dep_type, source_symbol)  -- outbound call graph
+idx_deps_call_target_qual  (repo_id, dep_type, target_qualified_symbol)
+idx_symbols_name_qualified (name, qualified_name)
+idx_symbols_qualified_lookup (qualified_name)
 idx_summaries_file         (file_id)
 idx_summaries_hash         (content_hash)
 idx_symbols_qualified      (file_id, qualified_name)
@@ -198,15 +215,22 @@ file modificato (edit esterno, Git, altro processo)
 ## Query di esempio (interrogare i DB a mano)
 
 ```sql
--- Chi chiama compute_file_hash (call graph)
+-- Esempio del tier bare_exact; il resolver lo esegue solo se i tier precedenti non hanno hit.
 SELECT DISTINCT source_symbol, source_path FROM dependencies
 WHERE repo_id = :repo AND dep_type = 'call'
-  AND (target_symbol = 'compute_file_hash' OR target_symbol LIKE '%compute_file_hash%');
+  AND target_symbol = 'compute_file_hash';
 
--- Cosa chiama indexer::index_file
+-- Tier esatto PAR-02: chi chiama esattamente objectA.execute (solo gli edge
+-- scritti così; il metodo omonimo di objectB NON viene aggregato)
+SELECT DISTINCT COALESCE(NULLIF(target_qualified_symbol, ''), target_symbol) AS callee,
+       source_symbol, source_path, receiver_symbol
+FROM dependencies
+WHERE repo_id = :repo AND dep_type = 'call' AND target_qualified_symbol = 'objectA.execute';
+
+-- Cosa chiama indexer::index_file (identità esatta del caller)
 SELECT DISTINCT target_symbol FROM dependencies
 WHERE repo_id = :repo AND dep_type = 'call'
-  AND (source_symbol = 'indexer::index_file' OR source_symbol LIKE '%indexer::index_file%');
+  AND source_symbol = 'indexer::index_file';
 
 -- Chi include un header
 SELECT source_path FROM dependencies

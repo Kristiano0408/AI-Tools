@@ -3,6 +3,7 @@
 
 #include "server/tools_internal.h"
 
+#include "engine/call_resolver.h"
 #include "engine/content_hasher.h"
 #include "engine/dependency_graph.h"
 #include "engine/indexer.h"
@@ -261,12 +262,42 @@ std::string handle_symbol_search(const ToolContext& ctx) {
             result["filters_applied"] = json::array({"symbol_type"});
         }
         result["symbols"] = json(symbol_index::format_symbol_details(regions));
-        auto callers = dependency_graph::get_callers(store, repo_id, name);
-        result["callers"] = json(callers);
+        call_resolver::Options caller_options;
+        auto caller_graph = dependency_graph::get_call_graph(store, repo_id, name, /*outbound=*/false,
+                                                              caller_options);
+        json callers = json::array();
+        json caller_edges = json::array();
+        for (const auto& edge : caller_graph.edges) {
+            std::string via;
+            if (!edge.via.empty()) via = " via " + edge.via;
+            else if (edge.receiver_kind == "named" && !edge.receiver.empty()) via = " via " + edge.receiver;
+            callers.push_back(edge.caller + " (" + edge.caller_file + ")" + via);
+            json item = {
+                {"caller", edge.caller},
+                {"caller_file", edge.caller_file},
+                {"callee", edge.callee_display},
+                {"resolution", call_resolver::resolution_state_name(edge.state)},
+                {"match_mode", call_resolver::tier_name(caller_graph.query_tier)},
+                {"call_line", edge.call_line},
+                {"via", edge.via.empty() && edge.receiver_kind == "named" ? edge.receiver : edge.via},
+                {"candidates", edge.candidates}
+            };
+            if (edge.reason != call_resolver::UnresolvedReason::none)
+                item["reason"] = call_resolver::unresolved_reason_name(edge.reason);
+            caller_edges.push_back(std::move(item));
+        }
+        result["callers"] = std::move(callers);
+        result["caller_edges"] = std::move(caller_edges);
+        if (!caller_graph.failure.empty()) {
+            result["caller_graph_complete"] = false;
+            result["caller_graph_error"] = caller_graph.failure;
+        }
     }
     paginate_array(result["symbols"], arguments, result, "symbols", 50);
     if (result.contains("callers"))
         paginate_array(result["callers"], arguments, result, "callers", 50);
+    if (result.contains("caller_edges"))
+        paginate_array(result["caller_edges"], arguments, result, "caller_edges", 50);
     if (!workspace_ambiguity_hints().empty() && !result.contains("workspace_repo_candidates"))
         result["workspace_repo_candidates"] = workspace_ambiguity_hints();
     return tool_result(result);
@@ -712,26 +743,194 @@ std::string handle_dependency_graph(const ToolContext& ctx) {
     if (arguments.contains("symbol")) {
         if (repo_id.empty()) return tool_error("symbol dependency query requires repo_id (the call graph is per repository)");
         std::string symbol = arguments["symbol"].get<std::string>();
+        bool include_edges = arguments.value("include_edges", false);
 
         json result = {{"symbol", symbol}};
         // A call-graph query reads the persisted index: ensure it exists,
         // otherwise an empty result would look like "no callers" instead
         // of "not indexed".
         if (!ensure_repo_indexed(store, repo_id, repo, result)) return tool_result(result);
-        if (direction == "out" || direction == "both")
-            result["callees"] = json(dependency_graph::get_callees(store, repo_id, symbol));
+
+        call_resolver::Options opt;
+
+        call_resolver::CallGraphResult callers_graph;
+        call_resolver::CallGraphResult callees_graph;
+
         if (direction == "in" || direction == "both")
-            result["callers"] = json(dependency_graph::get_callers(store, repo_id, symbol));
+            callers_graph = dependency_graph::get_call_graph(store, repo_id, symbol, /*outbound=*/false, opt);
+        if (direction == "out" || direction == "both")
+            callees_graph = dependency_graph::get_call_graph(store, repo_id, symbol, /*outbound=*/true, opt);
+        if (!callers_graph.failure.empty() || !callees_graph.failure.empty()) {
+            const std::string& failure = !callers_graph.failure.empty()
+                                             ? callers_graph.failure
+                                             : callees_graph.failure;
+            return tool_error("Call graph query failed: " + failure);
+        }
+
+        // Format callers and callees strings
+        auto format_edge_via = [](const call_resolver::CallEdge& e) -> std::string {
+            if (!e.via.empty()) return " via " + e.via;
+            if (e.receiver_kind == "named" && !e.receiver.empty()) return " via " + e.receiver;
+            return "";
+        };
+
+        if (direction == "out" || direction == "both") {
+            std::vector<std::string> callees_list;
+            for (const auto& e : callees_graph.edges) {
+                callees_list.push_back(e.callee_display + " (" + e.caller_file + ")" + format_edge_via(e));
+            }
+            result["callees"] = json(callees_list);
+        }
+        if (direction == "in" || direction == "both") {
+            std::vector<std::string> callers_list;
+            for (const auto& e : callers_graph.edges) {
+                callers_list.push_back(e.caller + " (" + e.caller_file + ")" + format_edge_via(e));
+            }
+            result["callers"] = json(callers_list);
+        }
+
+        // Determine primary query tier for match_mode
+        call_resolver::Tier effective_tier = call_resolver::Tier::substring;
+        if (direction == "in") {
+            effective_tier = callers_graph.query_tier;
+        } else if (direction == "out") {
+            effective_tier = callees_graph.query_tier;
+        } else {
+            // "both": pick the stronger tier with edges, or callers
+            if (!callers_graph.edges.empty() && callees_graph.edges.empty())
+                effective_tier = callers_graph.query_tier;
+            else if (callers_graph.edges.empty() && !callees_graph.edges.empty())
+                effective_tier = callees_graph.query_tier;
+            else if (!callers_graph.edges.empty() && !callees_graph.edges.empty())
+                effective_tier = std::min(callers_graph.query_tier, callees_graph.query_tier);
+            else
+                effective_tier = callers_graph.query_tier;
+        }
+        result["match_mode"] = call_resolver::tier_name(effective_tier);
+        if (effective_tier == call_resolver::Tier::substring) {
+            result["hint"] = "Call graph matched by substring: verify the qualified symbol before treating it as an exact hit.";
+        }
+
+        // Aggregate resolution state across all returned edges
+        bool is_ambiguous = callers_graph.ambiguous || callees_graph.ambiguous;
+        result["ambiguous"] = is_ambiguous;
+
+        std::vector<const call_resolver::CallEdge*> all_edges;
+        if (direction == "in" || direction == "both")
+            for (const auto& e : callers_graph.edges) all_edges.push_back(&e);
+        if (direction == "out" || direction == "both")
+            for (const auto& e : callees_graph.edges) all_edges.push_back(&e);
+
+        if (all_edges.empty()) {
+            result["resolution"] = "none";
+        } else if (is_ambiguous) {
+            result["resolution"] = "ambiguous";
+        } else {
+            auto aggregate_state = [](call_resolver::ResolutionState state) -> const char* {
+                switch (state) {
+                    case call_resolver::ResolutionState::resolved_declared:
+                    case call_resolver::ResolutionState::resolved_via_declaration_initializer:
+                        return "declared";
+                    case call_resolver::ResolutionState::resolved_base_declared:
+                        return "declared_base";
+                    case call_resolver::ResolutionState::narrowed_arity:
+                        return "narrowed_arity";
+                    case call_resolver::ResolutionState::ambiguous_candidates:
+                        return "ambiguous";
+                    case call_resolver::ResolutionState::spelling:
+                    case call_resolver::ResolutionState::unresolved:
+                    case call_resolver::ResolutionState::legacy_unknown:
+                        return "spelling";
+                }
+                return "spelling";
+            };
+            auto first_state = all_edges[0]->state;
+            bool uniform = true;
+            for (const auto* e : all_edges) {
+                if (aggregate_state(e->state) != aggregate_state(first_state)) { uniform = false; break; }
+            }
+            if (uniform) {
+                result["resolution"] = aggregate_state(first_state);
+            } else {
+                result["resolution"] = "mixed";
+            }
+        }
+
+        // Aggregate candidates
+        json candidates_json = json::array();
+        ankerl::unordered_dense::set<std::string> seen_cands;
+        auto add_candidate = [&](const std::string& c) {
+            if (seen_cands.insert(c).second) candidates_json.push_back(c);
+        };
+        for (const auto& c : callers_graph.candidates)
+            add_candidate(c.file_path + " | " + c.qualified_name + " (" + c.symbol_type + ")");
+        for (const auto& c : callees_graph.candidates)
+            add_candidate(c.file_path + " | " + c.qualified_name + " (" + c.symbol_type + ")");
+        for (const auto* e : all_edges)
+            for (const auto& c : e->candidates) add_candidate(c);
+        result["candidates"] = candidates_json;
+
+        // Unresolved reason aggregate counts
+        std::map<std::string, int> reason_counts;
+        for (const auto* e : all_edges) {
+            if (e->reason != call_resolver::UnresolvedReason::none) {
+                reason_counts[call_resolver::unresolved_reason_name(e->reason)]++;
+            }
+        }
+        json unresolved_reasons_json = json::array();
+        for (const auto& [r_name, r_cnt] : reason_counts) {
+            unresolved_reasons_json.push_back({{"reason", r_name}, {"count", r_cnt}});
+        }
+        result["unresolved_reasons"] = unresolved_reasons_json;
+
+        // Documented fixed limitation string
+        result["limitation"] = "Overload by argument type, dispatch beyond declared bases, auto/typedef deduction, template args, function pointers, and indirect calls are not resolved; type resolution is C/C++/CUDA only (Python and regex are spelling-only).";
+
+        // Structured edges array (when include_edges is requested)
+        if (include_edges) {
+            json edges_json = json::array();
+            for (const auto* e : all_edges) {
+                const std::string via = !e->via.empty()
+                                            ? e->via
+                                            : (e->receiver_kind == "named" ? e->receiver : std::string());
+                json edge_item = {
+                    {"caller", e->caller},
+                    {"caller_file", e->caller_file},
+                    {"callee", e->callee_display},
+                    {"receiver", e->receiver},
+                    {"receiver_kind", e->receiver_kind},
+                    {"call_kind", e->call_kind},
+                    {"call_line", e->call_line},
+                    {"arg_count", e->arg_count},
+                    {"state", call_resolver::resolution_state_name(e->state)},
+                    {"resolution", call_resolver::resolution_state_name(e->state)},
+                    {"candidates", e->candidates},
+                    {"via", via}
+                };
+                if (e->reason != call_resolver::UnresolvedReason::none) {
+                    edge_item["reason"] = call_resolver::unresolved_reason_name(e->reason);
+                }
+                if (!e->resolved_qualified_name.empty()) {
+                    edge_item["resolved_qualified_name"] = e->resolved_qualified_name;
+                }
+                edges_json.push_back(edge_item);
+            }
+            result["edges"] = edges_json;
+            paginate_array(result["edges"], arguments, result, "edges", 100);
+        }
+
         if (result.contains("callees"))
             paginate_array(result["callees"], arguments, result, "callees", 100);
         if (result.contains("callers"))
             paginate_array(result["callers"], arguments, result, "callers", 100);
 
         // MCP-01/MCP-02: depth>1 is a file-graph property (transitive
-        // include/import). The name-based call graph (PAR-02) resolves direct
-        // edges only, so a caller asking for depth>1 here gets direct edges and
-        // is TOLD so, instead of seeing an unlabelled result it may believe is
-        // transitive — the same honesty the file branch now shows.
+        // include/import). The call graph (PAR-02) resolves direct edges only
+        // — by the call-site spelling recorded at indexing time (qualified
+        // name + receiver), not by type analysis — so a caller asking for
+        // depth>1 here gets direct edges and is TOLD so, instead of seeing an
+        // unlabelled result it may believe is transitive — the same honesty
+        // the file branch now shows.
         if (arguments.contains("depth")) {
             const int symbol_depth = arguments["depth"].get<int>();
             if (symbol_depth > 1) {
@@ -740,8 +939,9 @@ std::string handle_dependency_graph(const ToolContext& ctx) {
                 result["depth_not_applied"] = true;
                 result["depth_hint"] = "depth>1 traverses include/import edges between files; the "
                                        "call graph resolves direct call edges between symbols only "
-                                       "(name-based resolution). Call dependency_graph with file_path "
-                                       "for transitive file reachability.";
+                                       "(qualified-name + receiver resolution; syntactic, not type-"
+                                       "semantic). Call dependency_graph with file_path for "
+                                       "transitive file reachability.";
             }
         }
         return tool_result(result);

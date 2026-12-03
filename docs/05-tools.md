@@ -119,11 +119,11 @@ Risposta reale (cross-repo):
 ## 4. `symbol_search` — dettagli simbolo + callers
 
 **Input**: `name` (obbligatorio), `repo_id?`, `path?`, `symbol_type?` (stessi valori tipizzati di `repository_search`), `limit?`, `offset?`.
-**Output**: `{symbols:[blocco testo con qualified name/signature/file/scope], match_mode, callers:["symbol (file)", ...]}`. `callers` è presente solo con `repo_id`.
+**Output**: `{symbols:[blocco testo con qualified name/signature/file/scope], match_mode, callers:["symbol (file)", ...], caller_edges:[...]}`. `callers` resta compatibile; `caller_edges` annota ogni edge con `resolution`, `match_mode`, call line, via e candidati. È presente solo con `repo_id`.
 
 La risoluzione applica una sola tier, dalla più forte: `exact_qualified` (qualified name esatto), `exact_name` (nome bare esatto), `substring` (parte del nome bare o qualified). `match_mode` dichiara quale tier ha prodotto i risultati; i match `substring` sono approssimativi e accompagnati da un hint. Un qualified name è incluso nell'output quando differisce dal nome bare.
 
-**Regola d'uso identità (MCP-04)**: la grafia qualificata mostrata nell'output (`qualified_name`, es. `indexer::index_file`) è l'argomento `symbol` esatto da passare a `symbol_summary` e `symbol_source` per selezionare univocamente il simbolo; i match di tier `substring` sono indizi per l'utente/agente, non riferimenti certi. Il call graph resta name-based e non risolve semanticamente overload o dispatch.
+**Regola d'uso identità (MCP-04)**: la grafia qualificata mostrata nell'output (`qualified_name`, es. `indexer::index_file`) è l'argomento `symbol` esatto da passare a `symbol_summary` e `symbol_source` per selezionare univocamente il simbolo; i match di tier `substring` sono indizi, non riferimenti certi. Il call graph riusa i tier PAR-02/PAR-03 e gli stati del resolver; i dettagli e i limiti sono nella sezione `dependency_graph`.
 
 ```json
 {"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"symbol_search","arguments":
@@ -140,8 +140,10 @@ Risposta reale:
 
 ## 5. `dependency_graph` — grafo file o call graph simboli
 
-**Input**: `file_path` **oppure** `symbol`; `repo_id?` (obbligatorio per query symbol); `path?`; `direction` (`in`|`out`|`both`, default `both`); `depth` (default 1; >1 = BFS transitivo per file in entrambe le direzioni); `limit?`, `offset?`.
-**Output file**: `{dependencies:[...], dependents:[...], traversal}`. `out` restituisce ciò da cui il file dipende; `in` i file che dipendono dal target; `both` entrambe le direzioni. **Output symbol**: `{symbol, callees:[...], callers:[...]}`. Il call graph restituisce archi diretti; se viene passato `depth>1`, `depth_not_applied` e `depth_hint` lo rendono esplicito. Le traversate file-level riportano se il limite di sicurezza è stato raggiunto.
+**Input**: `file_path` **oppure** `symbol`; `repo_id?` (obbligatorio per query symbol); `path?`; `direction` (`in`|`out`|`both`, default `both`); `depth` (default 1; >1 = BFS transitivo per file in entrambe le direzioni); `include_edges?` (default false); `limit?`, `offset?`.
+**Output file**: `{dependencies:[...], dependents:[...], traversal}`. **Output symbol** conserva `{symbol, callees:[...], callers:[...]}` e aggiunge `resolution`, `match_mode`, `ambiguous`, `candidates`, `unresolved_reasons`, `limitation`; `edges[]` compare solo con `include_edges=true`. Gli edge sono diretti; `depth>1` è dichiarato non applicato. Le traversate file-level riportano se il limite di sicurezza è stato raggiunto.
+
+Tier call graph PAR-03 con short-circuit al primo hit: `exact_call_site_spelling`, `qualified_identity`, `bare_exact`, `declaration_resolved`, `base_declared`, `by_tail`, `substring`. `match_mode` nomina il tier; substring è ultimo e ha un hint. Risoluzione dichiarata C/C++/CUDA: `this`, receiver tipizzato da dichiarazioni, basi dichiarate con visita limitata e narrowing per arità. Più candidate producono identità complete, mai una scelta. Python/regex restano `spelling`. `limitation` elenca ciò che resta fuori: overload per tipo argomento, deduzione auto/typedef/template, function pointer, chiamate indirette e dispatch oltre basi dichiarate.
 
 ```json
 {"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"dependency_graph","arguments":
@@ -161,7 +163,7 @@ Risposta reale:
             "tools::call_tool (.../src/server/tools.cpp)",
             "run_store_tests (.../tests/test_store.cpp)"]}
 ```
-**Note**: i path relativi sono normalizzati ai path canonici assoluti usati nel DB. Le query symbol accettano nomi bare o qualificati; il matching del call graph è approssimativo/name-based e non equivale a risoluzione semantica.
+**Note**: i path relativi sono normalizzati ai path canonici assoluti usati nel DB. Le query symbol accettano nomi bare, qualificati o la grafia esatta di un call site (`oggetto.metodo`); il resolver applica i tier PAR-02/PAR-03 e gli stati dichiarati documentati sopra, senza affermare una risoluzione semantica completa.
 
 ---
 

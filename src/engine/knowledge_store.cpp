@@ -229,6 +229,69 @@ KnowledgeStore::Transaction::~Transaction() {
     if (open_) rollback();
 }
 
+// PAR-03: parameter accumulation for the variadic execute()/exec() forms. An
+// empty optional is kept as an absent slot (bind_params turns it into SQL
+// NULL); every other argument becomes a text value, exactly like to_param did.
+void KnowledgeStore::accumulate(ParamList& list, const std::string& value) {
+    list.push_back(value);
+}
+
+void KnowledgeStore::accumulate(ParamList& list, const char* value) {
+    list.push_back(std::string(value));
+}
+
+void KnowledgeStore::accumulate(ParamList& list, const std::optional<std::string>& value) {
+    list.push_back(value);
+}
+
+// One bind loop for every write: text when the slot holds a value, SQL NULL
+// when it is deliberately absent. This is the single place the NULL rule lives.
+int KnowledgeStore::bind_params(sqlite3_stmt* stmt, const ParamList& params) {
+    for (size_t i = 0; i < params.size(); i++) {
+        int rc;
+        if (params[i].has_value()) {
+            rc = sqlite3_bind_text(stmt, static_cast<int>(i + 1),
+                                   params[i]->c_str(), -1, SQLITE_STATIC);
+        } else {
+            rc = sqlite3_bind_null(stmt, static_cast<int>(i + 1));
+        }
+        if (rc != SQLITE_OK) {
+            error_ = sqlite3_errmsg(db_);
+            sqlite3_reset(stmt);
+            return rc;
+        }
+    }
+    return SQLITE_OK;
+}
+
+int KnowledgeStore::execute_list(const std::string& sql, const ParamList& params) {
+    if (!db_) return SQLITE_ERROR;
+
+#ifdef AI_TOOLS_DEBUG
+    PERF_SCOPE(sql_probe_key("sql.execute", sql));
+    PERF_COUNTER("sql.execute.total");
+#endif
+    if (consume_sql_fault(sql)) {
+        error_ = sqlite3_errstr(fault_rc_);
+        return fault_rc_;
+    }
+
+    sqlite3_stmt* stmt = prepare_cached(sql);
+    if (!stmt) return SQLITE_ERROR;
+
+    int bind_result = bind_params(stmt, params);
+    if (bind_result != SQLITE_OK) return bind_result;
+
+    int rc = sqlite3_step(stmt);
+    int result = (rc == SQLITE_ROW) ? SQLITE_ROW : SQLITE_OK;
+    if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
+        error_ = sqlite3_errmsg(db_);
+    }
+
+    sqlite3_reset(stmt);
+    return result;
+}
+
 int KnowledgeStore::Transaction::exec(const std::string& sql, const std::vector<std::string>& params) {
     if (!open_) return SQLITE_ERROR; // the BEGIN failed: this scope is inert
     // A poisoned scope keeps running its statements — sqlite3 does not stop a
@@ -237,6 +300,22 @@ int KnowledgeStore::Transaction::exec(const std::string& sql, const std::vector<
     // FIRST failure is what gets recorded as this scope's cause (the one that
     // made the batch uncommittable), not the last incidental one.
     int rc = store_.execute(sql, params);
+    if (!KnowledgeStore::statement_ok(rc)) {
+        poisoned_ = true;
+        if (error_.empty()) {
+            error_ = store_.get_error();
+            if (error_.empty()) {
+                std::string head = sql.substr(0, sql.find(' '));
+                error_ = "statement failed: " + (head.empty() ? "sql" : head);
+            }
+        }
+    }
+    return rc;
+}
+
+int KnowledgeStore::Transaction::exec_list(const std::string& sql, const ParamList& params) {
+    if (!open_) return SQLITE_ERROR; // inert scope, same rule as exec()
+    int rc = store_.execute_list(sql, params);
     if (!KnowledgeStore::statement_ok(rc)) {
         poisoned_ = true;
         if (error_.empty()) {
@@ -365,6 +444,13 @@ std::vector<std::vector<std::string>> KnowledgeStore::query(const std::string& s
 }
 
 std::vector<std::vector<std::string>> KnowledgeStore::query(const std::string& sql, const std::vector<std::string>& params) {
+    ParamList list;
+    list.reserve(params.size());
+    for (const auto& p : params) accumulate(list, p);
+    return query_list(sql, list);
+}
+
+std::vector<std::vector<std::string>> KnowledgeStore::query_list(const std::string& sql, const ParamList& params) {
     std::vector<std::vector<std::string>> results;
     last_query_failed_ = false;
 
@@ -394,14 +480,14 @@ std::vector<std::vector<std::string>> KnowledgeStore::query(const std::string& s
         return results;
     }
 
-    for (size_t i = 0; i < params.size(); i++) {
-        int rc = sqlite3_bind_text(stmt, static_cast<int>(i + 1), params[i].c_str(), -1, SQLITE_STATIC);
-        if (rc != SQLITE_OK) {
-            error_ = sqlite3_errmsg(db_);
-            last_query_failed_ = true;
-            sqlite3_reset(stmt);
-            return results;
-        }
+    // PAR-03: the same single null-bind rule execute_list uses — an absent slot
+    // is SQL NULL on reads too, so a resolver query can ask "the column has a
+    // recorded value" instead of matching an empty string.
+    if (bind_params(stmt, params) != SQLITE_OK) {
+        error_ = sqlite3_errmsg(db_);
+        last_query_failed_ = true;
+        sqlite3_reset(stmt);
+        return results;
     }
 
     int rc;
@@ -572,6 +658,24 @@ bool KnowledgeStore::init_schema() {
     // body_hash (SUM-01): SHA-256 of the symbol's line range within the
     // snapshot that produced content_hash_at_index, making "this derived
     // knowledge still describes these bytes" decidable per symbol.
+    //
+    // PAR-03 (static step) adds four syntactic facts the parser records, one
+    // per row type:
+    //   declared_type — for a declared variable/parameter/field symbol row: the
+    //                   normalized type text the declaration spells ("const Widget *").
+    //                   NULL = the parser recorded no type for this row (legacy
+    //                   rows, python rows, a type the parser cannot name, e.g. auto);
+    //   base_types    — for a class/struct row (C++/CUDA): '|' joined base
+    //                   spellings from its base_class_clause. NULL = not recorded
+    //                   (C, python, a parse-error-guarded subtree) — deliberately
+    //                   distinct from an empty list, so the resolver never walks a
+    //                   hierarchy it cannot trust;
+    //   aliases_to    — for a typedef/using row: the full recorded alias text.
+    //                   Recorded, never followed (documented PAR-03 gap);
+    //   arity         — for a function/method row: the number of declared
+    //                   parameters. NULL = not recorded; -1 = variadic/unknown.
+    //                   Arity is what allows narrowing same-name candidates;
+    //                   selection by argument TYPE is out of scope by design.
     schema_tx.exec("CREATE TABLE IF NOT EXISTS symbols ("
                    "symbol_id INTEGER PRIMARY KEY AUTOINCREMENT, "
                    "file_id INTEGER NOT NULL, "
@@ -586,7 +690,11 @@ bool KnowledgeStore::init_schema() {
                    "is_exported INTEGER DEFAULT 0, "
                    "content_hash_at_index TEXT, "
                    "qualified_name TEXT, "
-                   "body_hash TEXT)");
+                   "body_hash TEXT, "
+                   "declared_type TEXT, "
+                   "base_types TEXT, "
+                   "aliases_to TEXT, "
+                   "arity INTEGER)");
 
     // Migration: older databases lack the per-symbol identity columns
     // (SUM-01). qualified_name gets a conservative SQL backfill from the
@@ -619,9 +727,50 @@ bool KnowledgeStore::init_schema() {
                 "WHERE qualified_name IS NULL");
         }
         if (!has_body_hash) schema_tx.exec("ALTER TABLE symbols ADD COLUMN body_hash TEXT");
+        // PAR-03: the four syntactic-fact columns. Nothing is backfilled, on
+        // purpose: a legacy row genuinely does not know its declared type, its
+        // bases, its alias text or its arity, and the resolver treats NULL as
+        // 'unknown' (state legacy_unknown/spelling) instead of inventing a
+        // value — the identical rule the PAR-02 receiver_symbol migration uses.
+        bool has_declared_type = false, has_base_types = false, has_alias = false, has_arity = false;
+        for (const auto& c : symbol_cols) {
+            if (c.size() >= 2 && c[1] == "declared_type") has_declared_type = true;
+            if (c.size() >= 2 && c[1] == "base_types") has_base_types = true;
+            if (c.size() >= 2 && c[1] == "aliases_to") has_alias = true;
+            if (c.size() >= 2 && c[1] == "arity") has_arity = true;
+        }
+        if (!has_declared_type) schema_tx.exec("ALTER TABLE symbols ADD COLUMN declared_type TEXT");
+        if (!has_base_types) schema_tx.exec("ALTER TABLE symbols ADD COLUMN base_types TEXT");
+        if (!has_alias) schema_tx.exec("ALTER TABLE symbols ADD COLUMN aliases_to TEXT");
+        if (!has_arity) schema_tx.exec("ALTER TABLE symbols ADD COLUMN arity INTEGER");
     }
 
     // Create dependencies table
+    //
+    // PAR-02 (syntactic step): for a 'call' edge, target_symbol stays the bare
+    // callee tail (the matching identity every query already relies on), and
+    // three columns capture what the call SITE says without any type analysis:
+    //   target_qualified_symbol — the callee spelled as written ("obj.method",
+    //                             "ns::func"), so calls sharing a bare tail stay
+    //                             distinguishable;
+    //   receiver_symbol         — the receiver expression of a member call
+    //                             ("objectA", "this", "self"); NULL for direct
+    //                             calls and for every legacy edge;
+    //   call_kind               — 'direct' | 'method'; NULL when unknown.
+    // This records syntax, never a resolved callee type; call_resolver turns
+    // these facts into labelled resolution states at QUERY time (PAR-03).
+    //
+    // PAR-03 (static step) adds three call-site facts, same discipline:
+    //   call_line   — the line the call_expression starts on; what an
+    //                 in-scope declaration window is tested against.
+    //                 NULL = a legacy or fallback edge that recorded no line;
+    //   arg_count   — the number of argument expressions written at the call
+    //                 site; -1 = variadic/unparseable arity (never filtered on);
+    //                 NULL = not recorded (legacy row, pre-PAR-02 parser);
+    //   receiver_kind — 'named' | 'this' | 'expression'; NULL when unknown.
+    //                 Only a 'named'/'this' receiver is ever a resolution input.
+    // Nothing here is ever backfilled — a missing fact stays 'unknown', which
+    // call_resolver reports as spelling/legacy_unknown, never as a guess.
     schema_tx.exec("CREATE TABLE IF NOT EXISTS dependencies ("
                    "dep_id INTEGER PRIMARY KEY AUTOINCREMENT, "
                    "repo_id INTEGER NOT NULL, "
@@ -630,7 +779,47 @@ bool KnowledgeStore::init_schema() {
                    "source_symbol TEXT, "
                    "target_symbol TEXT, "
                    "dep_type TEXT, "
-                   "dep_direction TEXT)");
+                   "dep_direction TEXT, "
+                   "target_qualified_symbol TEXT, "
+                   "receiver_symbol TEXT, "
+                   "call_kind TEXT, "
+                   "call_line INTEGER, "
+                   "arg_count INTEGER, "
+                   "receiver_kind TEXT)");
+
+    // Migration: older databases lack the PAR-02 call-site columns. The
+    // backfill mirrors the symbols.qualified_name shape (ADD COLUMN and its
+    // backfill commit or cancel together inside the schema transaction):
+    // target_symbol already IS the callee text as recorded, so for legacy
+    // 'call' edges qualifying it to itself is exact, not a guess.
+    // receiver_symbol stays NULL — a legacy edge genuinely does not know its
+    // receiver, and pretending otherwise would be the false precision PAR-02
+    // warns against.
+    {
+        auto dep_cols = query("PRAGMA table_info(dependencies)");
+        bool has_qualified = false, has_receiver = false, has_kind = false;
+        bool has_call_line = false, has_arg_count = false, has_receiver_kind = false;
+        for (const auto& c : dep_cols) {
+            if (c.size() >= 2 && c[1] == "target_qualified_symbol") has_qualified = true;
+            if (c.size() >= 2 && c[1] == "receiver_symbol") has_receiver = true;
+            if (c.size() >= 2 && c[1] == "call_kind") has_kind = true;
+            if (c.size() >= 2 && c[1] == "call_line") has_call_line = true;
+            if (c.size() >= 2 && c[1] == "arg_count") has_arg_count = true;
+            if (c.size() >= 2 && c[1] == "receiver_kind") has_receiver_kind = true;
+        }
+        if (!has_qualified) {
+            schema_tx.exec("ALTER TABLE dependencies ADD COLUMN target_qualified_symbol TEXT");
+            schema_tx.exec("UPDATE dependencies SET target_qualified_symbol = target_symbol "
+                           "WHERE dep_type = 'call' AND target_symbol IS NOT NULL "
+                           "AND target_qualified_symbol IS NULL");
+        }
+        if (!has_receiver) schema_tx.exec("ALTER TABLE dependencies ADD COLUMN receiver_symbol TEXT");
+        if (!has_kind) schema_tx.exec("ALTER TABLE dependencies ADD COLUMN call_kind TEXT");
+        // PAR-03 columns: ADD COLUMN only, no backfill (see the table comment).
+        if (!has_call_line) schema_tx.exec("ALTER TABLE dependencies ADD COLUMN call_line INTEGER");
+        if (!has_arg_count) schema_tx.exec("ALTER TABLE dependencies ADD COLUMN arg_count INTEGER");
+        if (!has_receiver_kind) schema_tx.exec("ALTER TABLE dependencies ADD COLUMN receiver_kind TEXT");
+    }
 
     // Create summaries table
     //
@@ -762,6 +951,18 @@ bool KnowledgeStore::init_schema() {
     schema_tx.exec("CREATE INDEX IF NOT EXISTS idx_deps_type ON dependencies(repo_id, dep_type)");
     schema_tx.exec("CREATE INDEX IF NOT EXISTS idx_deps_source_symbol ON dependencies(repo_id, source_symbol)");
     schema_tx.exec("CREATE INDEX IF NOT EXISTS idx_deps_target_symbol ON dependencies(repo_id, target_symbol)");
+    // PAR-02: qualified call-site lookups ('obj.method' / 'ns::func') probe
+    // the exact spelling recorded at the call site.
+    schema_tx.exec("CREATE INDEX IF NOT EXISTS idx_deps_target_qualified ON dependencies(repo_id, target_qualified_symbol)");
+    // PAR-03: the call resolver reads call edges by the caller identity (an
+    // out-direction candidate fetch keyed on (repo, dep_type, source_symbol))
+    // and re-probes the recorded call-site spelling inside the 'call' subset
+    // only; the query-side candidate index leads on the symbol NAME and then
+    // covers the identity-keyed lookup the resolver batches per candidate name.
+    schema_tx.exec("CREATE INDEX IF NOT EXISTS idx_deps_call_source ON dependencies(repo_id, dep_type, source_symbol)");
+    schema_tx.exec("CREATE INDEX IF NOT EXISTS idx_deps_call_target_qual ON dependencies(repo_id, dep_type, target_qualified_symbol)");
+    schema_tx.exec("CREATE INDEX IF NOT EXISTS idx_symbols_name_qualified ON symbols(name, qualified_name)");
+    schema_tx.exec("CREATE INDEX IF NOT EXISTS idx_symbols_qualified_lookup ON symbols(qualified_name)");
     schema_tx.exec("CREATE INDEX IF NOT EXISTS idx_summaries_file ON summaries(file_id)");
     schema_tx.exec("CREATE INDEX IF NOT EXISTS idx_summaries_hash ON summaries(content_hash)");
     // SUM-01: hot lookups are 'all valid summaries of one file' (list mode)

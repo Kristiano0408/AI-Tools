@@ -150,7 +150,7 @@ tools::call_tool("index", args)
 │           │   ├── std::filesystem::exists / is_regular_file      [foglia]
 │           │   └── KnowledgeStore::execute(INSERT dependencies dep_type='include'|'import')
 │           ├── KnowledgeStore::execute("DELETE ... dep_type='call'")
-│           ├── per ogni SymbolDependency: KnowledgeStore::execute(INSERT dependencies dep_type='call', source_symbol, target_symbol)
+│           ├── per ogni SymbolDependency: INSERT dependencies dep_type='call' con target spelling, receiver, call_kind, line, arg_count, receiver_kind   [PAR-02/PAR-03]
 │           ├── KnowledgeStore::execute(UPSERT indexing_state ...)
 │           └── KnowledgeStore::execute("COMMIT")
 └── (senza file_path)
@@ -339,13 +339,15 @@ tools::call_tool("symbol_search", args)
 ```
 tools::call_tool("dependency_graph", args)
 ├── (con "symbol")
-│   ├── dependency_graph::get_callees(store, repo_id, symbol)
-│   │   └── dependency_graph::symbol_edges(store, repo_id, symbol, outbound=true)
-│   │       ├── dependency_graph::symbol_match_sql("source_symbol")  [foglia]
-│   │       └── KnowledgeStore::query(SELECT DISTINCT target_symbol, path ...
-│   │               WHERE dep_type='call' AND (source_symbol=? OR source_symbol LIKE ?))
-│   └── dependency_graph::get_callers(store, repo_id, symbol)
-│       └── symbol_edges(..., outbound=false)  → SELECT DISTINCT source_symbol ...
+│   ├── dependency_graph::get_call_graph(..., outbound)
+│   │   └── call_resolver::query_call_graph(store, repo_id, symbol, options)
+│   │       ├── read_edges(): exact call-site → qualified identity → bare exact → tail → substring
+│   │       ├── resolve each edge against live symbols: this/declared receiver/base/arity/scope
+│   │       └── CallGraphResult: tier, state, candidate identities, unresolved reasons, truncation
+│   ├── dependency_graph::get_callees/get_callers
+│   │   └── thin display wrappers over CallGraphResult; existing string shape retained
+│   └── tools_query::handle_dependency_graph
+│       └── structured MCP envelope; edges[] only when include_edges=true
 └── (con "file_path")
     ├── tools::guarded_path(...) o weakly_canonical                 → §4
     ├── dependency_graph::get_dependencies(store, repo_id, path)
@@ -470,6 +472,6 @@ tests/test_main.cpp::main()
 | `cache_manager::invalidate_transitive` *(deprecato)* | `KnowledgeStore::query` + `execute` ×2 per dipendente |
 | `cache_manager::get_stale_files` | `KnowledgeStore::query`, `content_hasher::compute_file_hash` |
 | `dependency_graph::get_all_dependencies` / `get_all_dependents` | bounded forward/reverse BFS over file include/import edges |
-| `dependency_graph::get_callees`/`get_callers` | `dependency_graph::symbol_edges` → `symbol_match_sql` |
+| `dependency_graph::get_callees`/`get_callers` | `call_resolver::query_call_graph` → labelled edge tiers and resolution |
 | `summary_store::store_file_summary` | `KnowledgeStore::query` + transazione RAII (`Transaction::exec` ×2) |
 | `symbol_index::*` | `KnowledgeStore::query` |

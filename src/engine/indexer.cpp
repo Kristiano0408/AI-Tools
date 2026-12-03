@@ -946,6 +946,15 @@ UpdateReport index_snapshot(knowledge_store::KnowledgeStore& store, const std::s
     // body_hash equals the body_hash of a live row derived from the bytes on
     // disk.
     //
+    // PAR-03 adds four syntactic fact columns to the SAME inventory (one
+    // symbols table, one read path for every consumer — search, summaries,
+    // outline, the resolver): declared_type / base_types / aliases_to / arity,
+    // written only where the parser actually recorded the fact; NULL means
+    // 'not recorded', never 'empty'. The symbol_type vocabulary stays what the
+    // published enum declares: a declaration row (local/parameter/field/global)
+    // is symbol_type 'variable' with its kind + scope + declared type inside
+    // this row, and typedef/using rows already carry their parser type.
+    //
     // The identity/hash of each symbol is computed once and kept here, because
     // the write below and the revival below must agree on the exact same value
     // for a given symbol — a second computation from a differently sliced
@@ -955,32 +964,135 @@ UpdateReport index_snapshot(knowledge_store::KnowledgeStore& store, const std::s
         std::string body_hash;
     };
     const char* scope_separator = (language == "python") ? "." : "::";
+    auto symbol_key_of = [&](const std::string& scope, const std::string& name,
+                             int start_line, int end_line) -> SymbolKey {
+        SymbolKey key;
+        key.qualified_name =
+            scope.empty() ? name : scope + scope_separator + name;
+        key.body_hash = content_hasher::compute_string_hash(
+            file_utils::slice_lines(content, start_line, end_line));
+        return key;
+    };
     std::vector<SymbolKey> symbol_keys;
     symbol_keys.reserve(metadata.symbols.size());
     for (const auto& sym : metadata.symbols) {
-        SymbolKey key;
-        key.qualified_name =
-            sym.scope.empty() ? sym.name : sym.scope + scope_separator + sym.name;
-        key.body_hash = content_hasher::compute_string_hash(
-            file_utils::slice_lines(content, sym.start_line, sym.end_line));
-        symbol_keys.push_back(key);
+        symbol_keys.push_back(
+            symbol_key_of(sym.scope, sym.name, sym.start_line, sym.end_line));
     }
+
+    // PAR-03: the parsed declarations join the same inventory. A declaration is
+    // deduplicated against a symbol row already naming the same identity (a
+    // function definition, or the variable symbol emit_declaration already
+    // writes), so one name never becomes two rows; what the extra rows carry is
+    // the declared type and the scope+line window, which is exactly what
+    // call_resolver needs to turn a receiver NAME into a TYPE.
+    struct DeclarationRow {
+        parser::DeclarationInfo decl;
+        SymbolKey key;
+    };
+    std::vector<DeclarationRow> declaration_rows;
+    declaration_rows.reserve(metadata.declarations.size());
+    {
+        ankerl::unordered_dense::set<std::string> seen_identities;
+        for (const auto& sym : metadata.symbols) {
+            seen_identities.insert(scope_separator + sym.scope + "\x1f" + sym.name +
+                                   "\x1f" + std::to_string(sym.start_line));
+        }
+        for (const auto& decl : metadata.declarations) {
+            if (decl.kind == "alias") continue; // typedef/using rows already exist as symbols
+            std::string identity = scope_separator + decl.scope + "\x1f" + decl.name +
+                                   "\x1f" + std::to_string(decl.start_line);
+            if (!seen_identities.insert(identity).second) continue;
+            declaration_rows.push_back({decl, symbol_key_of(decl.scope, decl.name,
+                                                            decl.start_line, decl.end_line)});
+        }
+    }
+    PERF_VALUE("indexer.index_snapshot.declarations", metadata.declarations.size());
+    PERF_VALUE("indexer.index_snapshot.declaration_rows", declaration_rows.size());
+
+    // One write shape for every inventory row: the fact columns are written as
+    // NULL when the parser did not record them (the resolver reads NULL as
+    // 'unknown', never as a value).
+    // A fact the parser did not record is written as SQL NULL (an absent
+    // optional slot), never as an empty string or a placeholder: 'unknown' and
+    // 'recorded empty' must stay two different facts for the resolver.
+    auto nullable = [](const std::string& value) -> std::optional<std::string> {
+        if (value.empty()) return std::nullopt;
+        return value;
+    };
+    auto insert_symbol_row = [&](const std::string& name, const std::string& symbol_type,
+                                 const std::string& signature, int start_line, int end_line,
+                                 const std::string& scope, bool is_declaration,
+                                 bool is_definition, bool is_exported,
+                                 const SymbolKey& key, const std::string& declared_type,
+                                 const std::string& base_types, const std::string& aliases_to,
+                                 int arity) {
+        tx.exec(
+            "INSERT INTO symbols (file_id, name, symbol_type, signature, start_line, end_line, scope, is_declaration, is_definition, is_exported, content_hash_at_index, qualified_name, body_hash, declared_type, base_types, aliases_to, arity) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            file_id, name, symbol_type, signature,
+            start_line, end_line, scope,
+            is_declaration ? 1 : 0,
+            is_definition ? 1 : 0,
+            is_exported ? 1 : 0,
+            file_hash,
+            key.qualified_name,
+            key.body_hash,
+            nullable(declared_type),
+            nullable(base_types),
+            nullable(aliases_to),
+            arity
+        );
+    };
 
     tx.exec("DELETE FROM symbols WHERE file_id = ?", file_id);
     for (size_t i = 0; i < metadata.symbols.size(); ++i) {
         const auto& sym = metadata.symbols[i];
-        tx.exec(
-            "INSERT INTO symbols (file_id, name, symbol_type, signature, start_line, end_line, scope, is_declaration, is_definition, is_exported, content_hash_at_index, qualified_name, body_hash) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            file_id, sym.name, sym.symbol_type, sym.signature,
-            sym.start_line, sym.end_line, sym.scope,
-            sym.is_declaration ? 1 : 0,
-            sym.is_definition ? 1 : 0,
-            sym.is_exported ? 1 : 0,
-            file_hash,
-            symbol_keys[i].qualified_name,
-            symbol_keys[i].body_hash
-        );
+        std::string base_types;
+        for (size_t b = 0; b < sym.base_types.size(); ++b) {
+            if (b) base_types += "|";
+            base_types += sym.base_types[b];
+        }
+        insert_symbol_row(sym.name, sym.symbol_type, sym.signature,
+                          sym.start_line, sym.end_line, sym.scope,
+                          sym.is_declaration, sym.is_definition, sym.is_exported,
+                          symbol_keys[i], /*declared_type=*/std::string(), base_types,
+                          /*aliases_to=*/std::string(),
+                          // -1 = the parser did not record an arity for this row
+                          // (NULL in the column); >= 0 is a declared count.
+                          sym.arity);
+    }
+
+    // typedef/using symbol rows carry the recorded alias text (never followed —
+    // documented PAR-03 gap), and their declared type is the alias itself.
+    {
+        ankerl::unordered_dense::map<std::string, std::string> alias_text;
+        for (const auto& decl : metadata.declarations) {
+            if (decl.kind != "alias") continue;
+            alias_text[decl.scope + "\x1f" + decl.name] = decl.alias_to;
+        }
+        if (!alias_text.empty()) {
+            for (size_t i = 0; i < metadata.symbols.size(); ++i) {
+                const auto& sym = metadata.symbols[i];
+                if (sym.symbol_type != "typedef" && sym.symbol_type != "using") continue;
+                auto it = alias_text.find(sym.scope + "\x1f" + sym.name);
+                if (it == alias_text.end()) continue;
+                tx.exec(
+                    "UPDATE symbols SET aliases_to = ?, declared_type = ? WHERE file_id = ? AND symbol_id = "
+                    "(SELECT symbol_id FROM symbols WHERE file_id = ? AND qualified_name = ? AND symbol_type = ? LIMIT 1)",
+                    it->second, it->second, file_id, file_id,
+                    symbol_keys[i].qualified_name, sym.symbol_type);
+            }
+        }
+    }
+
+    for (const auto& row : declaration_rows) {
+        const auto& decl = row.decl;
+        insert_symbol_row(decl.name, "variable", decl.declared_type.empty() ? decl.name : decl.declared_type,
+                          decl.start_line, decl.end_line, decl.scope,
+                          /*is_declaration=*/true, /*is_definition=*/false, /*is_exported=*/false,
+                          row.key, decl.declared_type, /*base_types=*/std::string(),
+                          /*aliases_to=*/std::string(), /*arity=*/-9);
     }
 
     // SUM-01 revival: revalidate one stored summary per parsed symbol whose
@@ -1083,13 +1195,31 @@ UpdateReport index_snapshot(knowledge_store::KnowledgeStore& store, const std::s
 
     // Replace symbol-level dependency edges (call graph) for this file
     tx.exec("DELETE FROM dependencies WHERE repo_id = ? AND source_path = ? AND dep_type = 'call'", repo_id, file_path);
+    int edges_with_arity = 0;
     for (const auto& sd : metadata.symbol_deps) {
+        // PAR-02: the bare tail (target_symbol) stays the matching identity;
+        // the call-site spelling and receiver ride alongside so a query can
+        // tell 'objectA.execute' from 'objectB.execute'. PAR-03 adds line,
+        // arity and receiver_kind. Syntax only — no type or overload
+        // resolution is claimed (or possible) here: call_resolver turns these
+        // facts into labelled states at query time, and an edge whose facts
+        // are missing (regex fallback, legacy parser) stays spelling-only.
+        if (sd.arg_count >= 0) ++edges_with_arity;
         tx.exec(
-            "INSERT INTO dependencies (repo_id, source_path, target_path, source_symbol, target_symbol, dep_type, dep_direction) "
-            "VALUES (?, ?, ?, ?, ?, 'call', 'out')",
-            repo_id, file_path, file_path, sd.caller, sd.callee
+            "INSERT INTO dependencies (repo_id, source_path, target_path, source_symbol, target_symbol, dep_type, dep_direction, "
+            "target_qualified_symbol, receiver_symbol, call_kind, call_line, arg_count, receiver_kind) "
+            "VALUES (?, ?, ?, ?, ?, 'call', 'out', ?, ?, ?, ?, ?, ?)",
+            repo_id, file_path, file_path, sd.caller, sd.callee,
+            sd.callee_qualified, nullable(sd.receiver), nullable(sd.call_kind),
+            sd.line,
+            // NULL for an unrecorded arity (fallback/legacy); 0 is a real fact:
+            // f() really has zero written arguments.
+            sd.arg_count < 0 ? std::optional<std::string>()
+                             : std::make_optional(std::to_string(sd.arg_count)),
+            nullable(sd.receiver_kind)
         );
     }
+    PERF_VALUE("indexer.index_snapshot.call_edges_with_arity", edges_with_arity);
 
     // Update indexing state. Indexing one file is a PARTIAL operation: it
     // must not present the repository as fully indexed (IDX-01). The status

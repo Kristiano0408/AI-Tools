@@ -266,6 +266,83 @@ int run_store_tests() {
         for (const auto& c : callers) if (c.find("run") != std::string::npos) caller_found = true;
         check(caller_found, "symbol caller edge queryable (helper <- run)");
 
+        // PAR-02: the call-site spelling and the receiver persist, and a query
+        // spelled like a call site returns exactly the edges written that way —
+        // the same-named method on the other receiver is not folded in.
+        write_file(repo_root + "/receivers.cpp", R"cpp(
+struct Runner { void execute(); };
+void drive(Runner objectA, Runner objectB) {
+    objectA.execute();
+    objectB.execute();
+}
+)cpp");
+        indexer::index_file(store, repo_root + "/receivers.cpp", repo.repo_id);
+        auto site_rows = store.query(
+            "SELECT target_qualified_symbol, receiver_symbol, call_kind FROM dependencies "
+            "WHERE repo_id = ? AND dep_type = 'call' AND target_symbol = 'execute' ORDER BY target_qualified_symbol",
+            repo.repo_id);
+        check(site_rows.size() == 2, "PAR-02: both execute edges persisted as distinct call-site rows");
+        bool a_row = false, b_row = false;
+        for (const auto& r : site_rows) {
+            if (r[0] == "objectA.execute" && r[1] == "objectA" && r[2] == "method") a_row = true;
+            if (r[0] == "objectB.execute" && r[1] == "objectB" && r[2] == "method") b_row = true;
+        }
+        check(a_row && b_row, "PAR-02: qualified spelling and receiver persisted per edge");
+        auto a_callers = dependency_graph::get_callers(store, repo.repo_id, "objectA.execute");
+        bool only_a = !a_callers.empty();
+        for (const auto& c : a_callers) if (c.find("objectB") != std::string::npos) only_a = false;
+        check(only_a, "PAR-02: exact call-site query returns only objectA's edge");
+        bool annotated = false;
+        for (const auto& c : a_callers) if (c.find("via objectA") != std::string::npos) annotated = true;
+        check(annotated, "PAR-02: caller result annotated with the recorded receiver");
+
+        // Migration smoke (same all-or-nothing discipline DB-01 guards): a
+        // database written BEFORE PAR-02 must reopen, gain the three columns
+        // and answer every legacy call query unchanged. Emulated by dropping
+        // the columns from this live database (index first, then columns),
+        // closing, and reopening the same file.
+        // SQLite refuses DROP COLUMN while an index still names the dropped
+        // column ("error in index ... after drop column"), so the emulation
+        // drops every index on the call-edge columns of BOTH eras first — a
+        // pre-PAR-02 database has only the pre-PAR-02 ones, and IF EXISTS
+        // makes dropping the newer ones a harmless no-op.
+        for (const char* index : {"idx_deps_source_symbol", "idx_deps_target_symbol",
+                                  "idx_deps_target_qualified", "idx_deps_call_source",
+                                  "idx_deps_call_target_qual"}) {
+            check(knowledge_store::KnowledgeStore::statement_ok(
+                      store.execute(std::string("DROP INDEX IF EXISTS ") + index)),
+                  std::string("PAR-02: legacy emulation drops ") + index);
+        }
+        check(knowledge_store::KnowledgeStore::statement_ok(
+                  store.execute("ALTER TABLE dependencies DROP COLUMN target_qualified_symbol")),
+              "PAR-02: legacy emulation drops target_qualified_symbol");
+        check(knowledge_store::KnowledgeStore::statement_ok(
+                  store.execute("ALTER TABLE dependencies DROP COLUMN receiver_symbol")),
+              "PAR-02: legacy emulation drops receiver_symbol");
+        check(knowledge_store::KnowledgeStore::statement_ok(
+                  store.execute("ALTER TABLE dependencies DROP COLUMN call_kind")),
+              "PAR-02: legacy emulation drops call_kind");
+        bool legacy_shape = true;
+        for (const auto& r : store.query("PRAGMA table_info(dependencies)")) {
+            if (r.size() >= 2 &&
+                (r[1] == "target_qualified_symbol" || r[1] == "receiver_symbol" || r[1] == "call_kind"))
+                legacy_shape = false;
+        }
+        check(legacy_shape, "PAR-02: legacy database shape really lacks the new columns");
+        store.close();
+        check(store.open(repo.db_path), "PAR-02: legacy-shape database reopens and migrates");
+        auto migrated = store.query(
+            "SELECT target_qualified_symbol, receiver_symbol FROM dependencies "
+            "WHERE repo_id = ? AND dep_type = 'call' AND target_symbol = 'helper'", repo.repo_id);
+        bool backfilled = false;
+        for (const auto& r : migrated) if (r[0] == "helper" && r[1].empty()) backfilled = true;
+        check(!migrated.empty() && backfilled,
+              "PAR-02: re-indexed edge backfills target_qualified_symbol from target_symbol, receiver stays unknown");
+        auto callers_after = dependency_graph::get_callers(store, repo.repo_id, "helper");
+        bool caller_survives = false;
+        for (const auto& c : callers_after) if (c.find("run") != std::string::npos) caller_survives = true;
+        check(caller_survives, "PAR-02: legacy bare-name call query still answers after the migration");
+
         // index_repository walks and skips build dirs
         fs::create_directories(repo_root + "/build");
         write_file(repo_root + "/build/generated.cpp", "int generated() { return 0; }\n");
@@ -283,16 +360,17 @@ int run_store_tests() {
         // files_indexed is the certified coverage (live file records), not the
         // number of reprocessed files. Re-running a full scan must certify a
         // coverage consistent with the live records and with the repository:
-        // build/generated.cpp stays excluded, the 3 real sources are covered.
+        // build/generated.cpp stays excluded, the 4 real sources (util.h,
+        // util.cpp, app.cpp, receivers.cpp from the PAR-02 checks) are covered.
         auto state2 = store.query("SELECT files_indexed, full_index_covered FROM indexing_state WHERE repo_id = ?", repo.repo_id);
-        check(!state2.empty() && state2[0][0] == "3" && state2[0][1] == "3",
+        check(!state2.empty() && state2[0][0] == "4" && state2[0][1] == "4",
               "full scan certifies a coverage consistent with live records");
         auto cov = indexer::repo_coverage(store, repo.repo_id, -1);
         check(cov.coverage == indexer::IndexCoverage::full_fresh &&
-              cov.files_total == 3 && cov.files_indexed == 3,
+              cov.files_total == 4 && cov.files_indexed == 4,
               "repo reports full-fresh coverage after a completed scan");
         auto gen_state = store.query("SELECT files_total FROM indexing_state WHERE repo_id = ?", repo.repo_id);
-        check(!gen_state.empty() && gen_state[0][0] == "3", "certified coverage excludes build/ files");
+        check(!gen_state.empty() && gen_state[0][0] == "4", "certified coverage excludes build/ files");
         check(!indexer::needs_indexing(store, source, repo.repo_id), "changed file re-indexed");
         check(!indexer::needs_indexing(store, header, repo.repo_id), "unchanged header untouched");
     }

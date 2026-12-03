@@ -1,4 +1,6 @@
 #include "dependency_graph.h"
+#include "call_resolver.h"
+
 #include <unordered_dense.h>
 #include <algorithm>
 #include <queue>
@@ -105,77 +107,67 @@ ankerl::unordered_dense::map<std::string, std::vector<std::string>> build_adjace
     return adj;
 }
 
+// PAR-03 (Phase 4): the SQL ladder lives in call_resolver. The old
+// `(col = ? OR col LIKE ?)` single predicate — one unlabelled mixture of exact
+// and substring matching — is gone: read_edges() in call_resolver.cpp runs
+// individually labelled tiers (exact_call_site_spelling | qualified_identity |
+// bare_exact | by_tail | substring), short-circuited at the first tier with
+// hits, so an exact answer can never silently absorb fuzzy noise. These two
+// functions are thin formatting wrappers: the display shape ("name (path) via
+// <receiver>") is exactly what PAR-02 established and what existing callers
+// and tests already read, now emitted from the resolver's structured edge.
 namespace {
 
-// Match a symbol by bare name or qualified name ("app::Widget::draw", "Config.validate")
-std::string symbol_match_sql(const std::string& column) {
-    return "(" + column + " = ? OR " + column + " LIKE ?)";
+// The "via" annotation for one resolved edge. A resolution through a declared
+// base names the base ("via Base"); an implicit-this or receiver-typed call
+// names what the resolution actually went through; an unresolved-but-recorded
+// method call keeps its raw receiver text, exactly as PAR-02 did. A legacy or
+// direct edge has none — no invented precision.
+std::string via_suffix(const call_resolver::CallEdge& edge) {
+    if (!edge.via.empty()) return " via " + edge.via;
+    if (edge.receiver_kind == "named" && !edge.receiver.empty()) return " via " + edge.receiver;
+    return "";
 }
 
-// Strip namespace qualifiers and template arguments: "shapes::helper",
-// "std::forward<Args>" -> "helper", "forward"
-std::string last_segment(const std::string& s) {
-    size_t p = s.rfind("::");
-    std::string seg = (p == std::string::npos) ? s : s.substr(p + 2);
-    size_t lt = seg.find('<');
-    if (lt != std::string::npos) seg = seg.substr(0, lt);
-    return seg;
+std::string format_edge(const call_resolver::CallEdge& edge, bool outbound) {
+    if (outbound) {
+        // Outbound display: the callee as the edge names it (recorded
+        // call-site spelling when present), with the receiver annotation.
+        return edge.callee_display + " (" + edge.caller_file + ")" + via_suffix(edge);
+    }
+    return edge.caller + " (" + edge.caller_file + ")" + via_suffix(edge);
 }
 
-std::vector<std::string> symbol_edges(knowledge_store::KnowledgeStore& store, const std::string& repo_id,
-                                      const std::string& symbol_name, bool outbound) {
+std::vector<std::string> format_edges(const call_resolver::CallGraphResult& graph, bool outbound) {
     std::vector<std::string> results;
-    std::string sel_symbol = outbound ? "target_symbol" : "source_symbol";
-    std::string match_symbol = outbound ? "source_symbol" : "target_symbol";
-
-    // Callers (outbound edges) are stored with their qualified name
-    // ("cache_manager::CacheManager::invalidate"), so a direct/qualified match
-    // already resolves them. Callees, however, are stored with the callee text
-    // as written at the call site: "obj.method(...)" records the bare "method",
-    // "ns::func(...)" records "ns::func". Querying a *qualified* callee would
-    // then silently find nothing. Resolve the qualified name to its bare tail
-    // and disambiguate bare matches via include linkage.
-    auto rows = store.query(
-        "SELECT DISTINCT d." + sel_symbol + ", f.path, d.source_path FROM dependencies d "
-        "JOIN files f ON f.repo_id = d.repo_id AND f.path = d.source_path "
-        "WHERE d.repo_id = ? AND d.dep_type = 'call' AND " + symbol_match_sql("d." + match_symbol) +
-        " ORDER BY d.source_path",
-        repo_id, symbol_name, "%" + symbol_name + "%"
-    );
-
-    for (const auto& row : rows) {
-        results.push_back(row[0] + " (" + row[2] + ")");
-    }
-
-    // Qualified callee lookup: a call like "store_.query(...)" records the bare
-    // "query" as the target, so querying the qualified "KnowledgeStore::query"
-    // would otherwise find nothing. Retry with the bare tail when the qualified
-    // name matched nothing. (Name-based, consistent with the documented
-    // resolution limitation.)
-    if (results.empty() && symbol_name.find("::") != std::string::npos) {
-        std::string bare = last_segment(symbol_name);
-        if (!bare.empty() && bare != symbol_name) {
-            auto bare_rows = store.query(
-                "SELECT DISTINCT d." + sel_symbol + ", d.source_path FROM dependencies d "
-                "WHERE d.repo_id = ? AND d.dep_type = 'call' AND d." + match_symbol + " = ? "
-                "ORDER BY d.source_path",
-                repo_id, bare);
-            for (const auto& row : bare_rows) {
-                results.push_back(row[0] + " (" + row[1] + ")");
-            }
-        }
-    }
+    results.reserve(graph.edges.size());
+    for (const auto& edge : graph.edges) results.push_back(format_edge(edge, outbound));
     return results;
 }
 
 } // namespace
 
 std::vector<std::string> get_callees(knowledge_store::KnowledgeStore& store, const std::string& repo_id, const std::string& symbol_name) {
-    return symbol_edges(store, repo_id, symbol_name, true);
+    call_resolver::Options options;
+    options.outbound = true;
+    return format_edges(call_resolver::query_call_graph(store, repo_id, symbol_name, options), true);
 }
 
 std::vector<std::string> get_callers(knowledge_store::KnowledgeStore& store, const std::string& repo_id, const std::string& symbol_name) {
-    return symbol_edges(store, repo_id, symbol_name, false);
+    call_resolver::Options options;
+    options.outbound = false;
+    return format_edges(call_resolver::query_call_graph(store, repo_id, symbol_name, options), false);
+}
+
+// Structured access to the same answer: every consumer that needs resolution
+// states, candidates or tiers (the MCP envelope, symbol_search's caller
+// annotations) reads through this instead of re-deriving anything from SQL.
+call_resolver::CallGraphResult get_call_graph(knowledge_store::KnowledgeStore& store, const std::string& repo_id,
+                                              const std::string& symbol_name, bool outbound,
+                                              const call_resolver::Options& options) {
+    auto query_options = options;
+    query_options.outbound = outbound;
+    return call_resolver::query_call_graph(store, repo_id, symbol_name, query_options);
 }
 
 }

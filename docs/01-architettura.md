@@ -118,7 +118,7 @@ Fallimenti isolati: file mancante → metadati vuoti senza crash; AST rotta → 
 #### dependency_graph.cpp / symbol_index.cpp / summary_store.cpp — query
 - `get_dependencies`/`get_dependents`: edge file-level (escludono `dep_type='call'`).
 - `get_all_dependencies`: BFS transitivo con `ankerl::unordered_dense::set` visited.
-- `get_callees`/`get_callers`: query sul call graph symbol-level con match su nome bare o qualificato.
+- `get_callees`/`get_callers`: wrapper sul `call_resolver` query-time; tier PAR-03 separati e labelizzati, stati per edge, ambiguità con candidati e risoluzione dichiarata live.
 - `symbol_index::*`: ricerca per nome pattern, per tipo, per file, dettagli completi.
 - `summary_store::*`: riassunti associati all'hash; `get_file_summary` ritorna solo riassunti con `is_valid=1` **e** `content_hash == hash corrente`.
 
@@ -138,10 +138,9 @@ client ──JSON──▶ run() legge riga
           ├▶ resolve_repo(): lookup_repository(repo_id) nel registry.db
           │     └▶ apre ~/.ai-tools/repos/a386.../knowledge.db
           ├▶ args contiene "symbol" → ramo symbol-level
-          │     └▶ dependency_graph::get_callers(store, repo_id, "compute_file_hash")
-          │           └▶ SQL: SELECT DISTINCT target_symbol... WHERE dep_type='call'
-          │                AND (source_symbol = ? OR source_symbol LIKE ?)
-          │                JOIN files ...
+          │     └▶ dependency_graph::get_call_graph(..., outbound=false)
+          │           └▶ call_resolver::query_call_graph: labelled tier ladder + live resolution
+          │                JOIN files (is_deleted=0); substring is a named final fallback
           └▶ tool_result({symbol, callers:[...]}) → JSON
   └▶ make_result(result, id) → cout << JSON << "\n"
 ```

@@ -50,6 +50,17 @@ FileMetadata parse_file(const std::string& file_path, const std::string& languag
     }
     metadata.symbols = detail::regex_extract_symbols(content);
     metadata.dependencies = detail::regex_extract_dependencies(content);
+    // PAR-02 closure: the fallback now records symbol-level call edges too
+    // (previously it emitted only file-level imports, so a js/ts/java/go/rb/rs
+    // caller was invisible to get_callers/get_callees and the MCP graph tool).
+    // The facts are approximations by construction: pattern-matching cannot see
+    // scope or type. A call edge from this extractor records the callee spelling
+    // as written, an approximate written-argument count, and whether the
+    // receiver reads as a name or an expression — single-file syntax only.
+    // Per plan PAR-03: a regex-derived edge can reach `spelling`, `candidates`,
+    // or `unresolved`; it must NEVER carry a resolution_* state (the resolver
+    // gates on the file's language for exactly this reason).
+    metadata.symbol_deps = detail::regex_extract_call_sites(content);
     return metadata;
 }
 
@@ -230,6 +241,80 @@ std::vector<std::string> regex_extract_dependencies(const std::string& content) 
         std::smatch m;
         if (std::regex_search(line, m, import_re)) {
             deps.push_back(m[3].str());
+        }
+    }
+    return deps;
+}
+
+// PAR-02 closure: call sites for the regex fallback. Line-leading `name(` or
+// `obj.name(` — deliberately narrow (only a call starting a line, or following
+// an operator/return), because broad pattern matching invents edges from words
+// inside strings and comments and every invented edge is a precision loss in
+// the graph.
+std::vector<SymbolDependency> regex_extract_call_sites(const std::string& content) {
+    std::vector<SymbolDependency> deps;
+    static const std::regex call_re(R"((^|[=>(,;{}+\-*/&|!?return\s])([A-Za-z_][A-Za-z0-9_.]*\())");
+
+    // Written argument count of a call whose spelled target ends just before
+    // '(' in `line`: scan the line text from that paren to its close, counting
+    // top-level commas. A call closed on a later line records -1 (unknown)
+    // rather than a guessed number — regex is not a parser and must say so.
+    auto written_arg_count = [](const std::string& text, size_t open) -> int {
+        int depth = 0;
+        int commas = 0;
+        for (size_t i = open; i < text.size(); ++i) {
+            char c = text[i];
+            if (c == '(' || c == '[' || c == '{') {
+                ++depth;
+            } else if (c == ')' || c == ']' || c == '}') {
+                --depth;
+                if (depth == 0) return (commas == 0 && i == open) ? 0 : commas + 1;
+            } else if (c == ',' && depth == 1) {
+                ++commas;
+            }
+        }
+        return -1; // not closed on this line
+    };
+
+    std::istringstream stream(content);
+    std::string line;
+    int line_no = 0;
+    while (std::getline(stream, line)) {
+        line_no++;
+        auto it = std::sregex_iterator(line.begin(), line.end(), call_re);
+        auto end = std::sregex_iterator();
+        for (; it != end; ++it) {
+            const std::smatch& m = *it;
+            std::string spelling = m[2].str();
+            if (!spelling.empty() && spelling.back() == '(') spelling.pop_back();
+            if (spelling.empty()) continue;
+            // Skip keywords that pattern-match as calls: control flow is not a call.
+            if (spelling == "if" || spelling == "while" || spelling == "for" ||
+                spelling == "switch" || spelling == "return" || spelling == "catch" ||
+                spelling == "with") {
+                continue;
+            }
+            SymbolDependency dep;
+            size_t dot = spelling.rfind('.');
+            if (dot != std::string::npos) {
+                dep.callee = spelling.substr(dot + 1);
+                dep.receiver = spelling.substr(0, dot);
+                dep.call_kind = "method";
+                // A single-identifier receiver reads as a name; a dotted chain
+                // (a.b.c.method) or anything else is an expression to the regex.
+                dep.receiver_kind = dep.receiver.find('.') == std::string::npos ? "named"
+                                                                                : "expression";
+            } else {
+                dep.callee = spelling;
+                dep.call_kind = "direct";
+            }
+            dep.callee_qualified = spelling;
+            dep.line = line_no;
+            // The match ends with '(' (spelling kept it before trimming), so the
+            // open paren sits at m.position(2) + spelling.size() in the line.
+            size_t open = static_cast<size_t>(m.position(2)) + spelling.size();
+            dep.arg_count = written_arg_count(line, open);
+            deps.push_back(dep);
         }
     }
     return deps;

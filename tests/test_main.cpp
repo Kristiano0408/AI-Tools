@@ -9,6 +9,7 @@ int run_snapshot_consistency_tests();
 int run_db_transaction_tests();
 int run_symbol_summary_tests();
 int run_repo_summary_tests();
+int run_call_graph_quality_tests();
 
 int main() {
     int total = 0;
@@ -30,6 +31,9 @@ int main() {
 
     std::cout << "\n=== Repository summary / knowledge revision tests (SUM-02) ===\n";
     total += run_repo_summary_tests();
+
+    std::cout << "\n=== Call graph quality (PAR-02/PAR-03) ===\n";
+    total += run_call_graph_quality_tests();
 
     std::cout << "\n=== Tools / server tests ===\n";
     total += run_tools_tests();

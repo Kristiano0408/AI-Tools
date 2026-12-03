@@ -51,6 +51,26 @@ static bool has_call(const parser::FileMetadata& md, const std::string& caller, 
     return false;
 }
 
+// PAR-02: the same call edge, checked with what the call SITE recorded — the
+// callee spelled as written and the receiver of a member call.
+static bool has_call_site(const parser::FileMetadata& md, const std::string& caller,
+                          const std::string& callee, const std::string& qualified,
+                          const std::string& receiver, const std::string& kind) {
+    for (const auto& d : md.symbol_deps) {
+        if (d.caller != caller || d.callee != callee) continue;
+        if (d.callee_qualified == qualified && d.receiver == receiver && d.call_kind == kind) return true;
+    }
+    return false;
+}
+
+// How many edges share a bare callee tail (used to prove two same-named
+// methods on different receivers are NOT collapsed into one edge).
+static int count_callee(const parser::FileMetadata& md, const std::string& callee) {
+    int n = 0;
+    for (const auto& d : md.symbol_deps) if (d.callee == callee) ++n;
+    return n;
+}
+
 static std::string write_fixture(const std::string& dir, const std::string& name, const std::string& content) {
     std::filesystem::path p = std::filesystem::path(dir) / name;
     std::ofstream f(p);
@@ -147,12 +167,34 @@ public:
         other();
     }
 };
+
+struct Runner {
+    void execute();
+};
+
+void drive(Runner objectA, Runner objectB, Nested outer) {
+    objectA.execute();
+    objectB.execute();
+    outer.inner.run();
+}
 )cpp");
     parser::FileMetadata mdcalls = parser::parse_cpp(calls_cpp);
     check(has_call(mdcalls, "compute", "helper"), "compute -> helper call edge");
     check(has_call(mdcalls, "compute", "compute"), "recursive call edge");
     check(has_call(mdcalls, "Svc::run", "helper"), "method call edge with qualified caller");
     check(has_call(mdcalls, "Svc::run", "other"), "unknown callee still captured");
+
+    // PAR-02: the call site records its spelling and receiver, so the same
+    // bare tail reached through two receivers stays two distinct edges.
+    check(has_call_site(mdcalls, "drive", "execute", "objectA.execute", "objectA", "method"),
+          "PAR-02: objectA.execute edge keeps receiver and call-site spelling");
+    check(has_call_site(mdcalls, "drive", "execute", "objectB.execute", "objectB", "method"),
+          "PAR-02: objectB.execute edge stays distinct from objectA.execute");
+    check(count_callee(mdcalls, "execute") == 2, "PAR-02: same-named methods on different receivers not collapsed");
+    check(has_call_site(mdcalls, "drive", "run", "outer.inner.run", "outer.inner", "method"),
+          "PAR-02: nested receiver expression preserved");
+    check(has_call_site(mdcalls, "compute", "helper", "helper", "", "direct"),
+          "PAR-02: direct call records qualified spelling with empty receiver");
 
     // ---- C ----
     std::cout << "[cpp_parser: C]\n";
@@ -231,6 +273,10 @@ def main(argv: List[str]) -> int:
     std::cout << "[symbol call edges: Python]\n";
     check(has_call(mdp, "main", "Config"), "main -> Config() constructor call");
     check(has_call(mdp, "Config.validate", "bool"), "method call edge with qualified caller");
+    // PAR-02: attribute calls keep the spelling and the receiver (no more
+    // silent truncation of 'cfg.validate' to 'validate').
+    check(has_call_site(mdp, "main", "validate", "cfg.validate", "cfg", "method"),
+          "PAR-02: cfg.validate edge keeps receiver and call-site spelling");
 
     // ---- CUDA ----
     std::cout << "[cuda_parser]\n";

@@ -295,7 +295,7 @@ Overload `parse_python(file_path[, content])` come `parse_cpp` (snapshot → nes
 - re-validazione hash-driven delle summary precedentemente invalidate (hash dello snapshot = hash della summary → `is_valid=1`).
 - `DELETE symbols WHERE file_id` + INSERT per ogni simbolo (con `content_hash_at_index`).
 - `DELETE dependencies WHERE source_path` + INSERT `include|import`; il target viene **risolto a file reale** se esiste su disco (relative `./x`, `../x` dal parent del file; altrimenti path assoluto o parent) → abilita lookup inversi e invalidazione transitiva. Se il target e' un path risolto che il database conosce come **tombstone** (`is_deleted=1`), l'edge viene **droppato** (non si crea un arco verso un path inesistente).
-- `DELETE dependencies WHERE dep_type='call'` + INSERT per ogni `SymbolDependency` con `source_symbol=caller`, `target_symbol=callee`.
+- `DELETE dependencies WHERE dep_type='call'` + INSERT per ogni `SymbolDependency` con `source_symbol=caller`, `target_symbol=callee` (coda bare), call-site spelling/receiver/kind e, da PAR-03, `call_line`, `arg_count`, `receiver_kind`. La risoluzione resta query-time; colonne nuove NULL non sono backfillate.
 - UPSERT `indexing_state` (`last_incremental_at`, status `partial` se non c'e' uno snapshot di copertura, altrimenti preservato; `files_indexed` = conteggio riga live).
 Ritorna `UpdateReport{ indexed, changed, propagated, truncated, dependents, content_hash, error }`.
 
@@ -376,11 +376,13 @@ Edge file-level `in`: `source_path` con `dep_type != 'call'`.
 ### `Traversed get_all_dependencies(store, repo_id, file_path)` / `get_all_dependents(...)`
 BFS transitivo rispettivamente sugli archi file-level source→target e sul grafo inverso, con insieme discovered per evitare duplicati/cicli e cap di 10.000 nodi. `Traversed` contiene `paths` e `truncated`, così il tool non presenta una visita troncata come completa.
 
-### `symbol_edges(store, repo_id, symbol_name, outbound)` *(anonima)*
-Query sul call graph: seleziona il lato opposto (`target_symbol` per callees, `source_symbol` per callers) con match `(col = ? OR col LIKE %?%)` — accetta sia nome bare (`helper`) sia qualificato (`indexer::helper`). Join su `files` per allegare il path del file sorgente dell'edge.
+Le query symbol passano da `call_resolver::query_call_graph`: tier separati e short-circuit (`exact_call_site_spelling`, `qualified_identity`, `bare_exact`, `declaration_resolved`, `base_declared`, `by_tail`, `substring`). `substring` è ultimo e nominato; una query bare non entra nel tier qualificato. Il resolver usa solo simboli live e risolve `this`, receiver con tipo dichiarato, basi dichiarate con visita limitata e arità. Più candidate diventano ambiguità con identità complete, mai una scelta. Python/regex restano spelling-only.
+
+### `call_resolver::query_call_graph(store, repo_id, query, options)`
+Unico punto di lettura strutturata del grafo: `CallGraphResult` contiene edge, stato, tier, candidati, ragione unresolved e troncamento. Le facts di risoluzione sono query-time su record live; non persistono dipendenze semantiche cross-file e DEP-03 resta invariato.
 
 ### `get_callees` / `get_callers`
-Wrapper di `symbol_edges` outbound/inbound. Formato risultato: `"symbol (file_path)"`.
+Wrapper di formattazione compatibili sopra `query_call_graph`. Mantengono `"symbol (file_path)"`, con `via <receiver>` o `via <base>` quando noto.
 
 ### `build_adjacency_list(store, repo_id)`
 Mappa `source → [targets]` su tutti gli edge file-level del repo (`ankerl::unordered_dense::map`).

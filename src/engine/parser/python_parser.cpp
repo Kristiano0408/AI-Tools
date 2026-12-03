@@ -1,5 +1,6 @@
 #include "python_parser.h"
 #include "../parser.h"
+#include "call_decl_utils.h"
 #include "../../utils/perf_metrics.h"
 
 #include <tree_sitter/api.h>
@@ -116,6 +117,12 @@ public:
             sym.end_line = ts_node_end_point(node).row + 1;
             sym.scope = scope;
             sym.is_definition = true;
+            // PAR-03: Python def parameters are always statically readable, so
+            // arity is recorded for every def (a *args/**kwargs signature records
+            // -1: the accepted count is not a fixed number). A Python call can
+            // pass any count anyway — arity narrows candidates only weakly here,
+            // and the resolver never claims declared status from a Python edge.
+            sym.arity = python_def_arity(node);
             metadata_.symbols.push_back(sym);
 
             // Symbol-level dependency edges: calls made inside this function.
@@ -207,27 +214,96 @@ private:
         metadata_.symbols.push_back(sym);
     }
 
+    // PAR-03: declared parameter count of a def; -1 when *args/**kwargs make
+    // the accepted count unfixed.
+    int python_def_arity(TSNode func) {
+        TSNode params = child_by_field(func, "parameters");
+        if (!node_is_named(params)) return -1;
+        int count = 0;
+        uint32_t named = ts_node_named_child_count(params);
+        for (uint32_t i = 0; i < named; ++i) {
+            TSNode child = ts_node_named_child(params, i);
+            const std::string t = ts_node_type(child);
+            if (t == "list_splat_pattern" || t == "dictionary_splat_pattern") return -1;
+            if (t == "/" || t == "*") continue; // positional-only / keyword-only markers
+            if (ts_node_is_error(child) || ts_node_is_missing(child)) return -1;
+            ++count;
+        }
+        return count;
+    }
+
+    // PAR-03: written argument count of a call; -1 when *args/**kwargs unpack
+    // (list_splat/dictionary_splat) makes the real count unknowable.
+    int python_call_arg_count(TSNode args) {
+        int count = 0;
+        uint32_t named = ts_node_named_child_count(args);
+        for (uint32_t i = 0; i < named; ++i) {
+            TSNode child = ts_node_named_child(args, i);
+            const std::string t = ts_node_type(child);
+            if (t == "list_splat_pattern" || t == "dictionary_splat_pattern") return -1;
+            if (ts_node_is_error(child) || ts_node_is_missing(child)) return -1;
+            ++count;
+        }
+        return count;
+    }
+
     void collect_calls(TSNode node, const std::string& caller) {
         std::string t = ts_node_type(node);
         if (t == "function_definition" || t == "class_definition") return; // inner scopes own their calls
+        // PAR-03/docs/07 P1-b minimal: never derive a call edge from an
+        // error-wrapped subtree (a Python ERROR node can name anything).
+        if (parser::detail::has_parse_error(node)) return;
 
         if (t == "call") {
             TSNode fn = child_by_field(node, "function");
             std::string callee;
+            std::string qualified;
+            std::string receiver;
+            std::string kind;
+            std::string receiver_kind;
             if (node_is_named(fn)) {
                 std::string ft = ts_node_type(fn);
-                if (ft == "identifier" || ft == "attribute") {
+                if (ft == "identifier") {
                     callee = node_text(fn, source_);
-                    // obj.method(...) -> keep just the method name for matching
+                    qualified = callee;
+                    kind = "direct";
+                } else if (ft == "attribute") {
+                    // PAR-02 (syntactic step): keep the call as written plus the
+                    // receiver ("obj.method", "self.run"), while the bare tail
+                    // stays the matching identity. objA.run vs objB.run remain
+                    // distinguishable without any type analysis.
+                    callee = node_text(fn, source_);
+                    qualified = callee;
                     size_t dot = callee.rfind('.');
-                    if (dot != std::string::npos) callee = callee.substr(dot + 1);
+                    if (dot != std::string::npos) {
+                        receiver = callee.substr(0, dot);
+                        callee = callee.substr(dot + 1);
+                    }
+                    kind = "method";
+                    // PAR-03: Python names are untyped; self/cls and a plain
+                    // identifier receiver record "named", anything computed
+                    // (f().run, obj[0].run, module.attr.chain) records
+                    // "expression". This is classification only — the resolver
+                    // never resolves a Python receiver to a type.
+                    TSNode obj = child_by_field(fn, "object");
+                    if (node_is_named(obj)) {
+                        const std::string ot = ts_node_type(obj);
+                        receiver_kind = (ot == "identifier" || ot == "attribute") ? "named"
+                                                                                 : "expression";
+                    }
                 }
             }
             if (!callee.empty()) {
                 SymbolDependency dep;
                 dep.caller = caller;
                 dep.callee = callee;
+                dep.callee_qualified = qualified;
+                dep.receiver = receiver;
+                dep.call_kind = kind;
+                dep.receiver_kind = receiver_kind;
                 dep.line = ts_node_start_point(node).row + 1;
+                TSNode args = child_by_field(node, "arguments");
+                dep.arg_count = node_is_named(args) ? python_call_arg_count(args) : -1;
                 metadata_.symbol_deps.push_back(dep);
             }
         }

@@ -3,6 +3,7 @@
 #include <sqlite3.h>
 #include <concepts>
 #include <functional>
+#include <optional>
 #include <unordered_dense.h>
 #include <string>
 #include <vector>
@@ -12,11 +13,24 @@ namespace knowledge_store {
 template <typename T>
 concept StringConvertibleParam = std::convertible_to<T, std::string> || std::integral<T>;
 
+// PAR-03: a parameter may also be a value that is deliberately ABSENT. The
+// variadic execute()/Transaction::exec() below accept std::optional<std::string>
+// and bind an empty optional as SQL NULL (accumulate + bind_params): 'the
+// parser did not record this fact' must land as NULL, because the resolver
+// distinguishes unknown from recorded-empty through exactly that distinction.
 template <typename... Args>
-concept StringConvertible = (StringConvertibleParam<Args> && ...);
+concept NullableStringParam = (std::convertible_to<Args, std::optional<std::string>> && ...);
+
+template <typename... Args>
+concept StringConvertible = ((StringConvertibleParam<Args> ||
+                              std::convertible_to<Args, std::optional<std::string>>) && ...);
 
 class KnowledgeStore {
 public:
+    // One parameter slot: a value, or deliberately absent (SQL NULL). Declared
+    // first because execute_list/query_list/Transaction all name it.
+    using ParamList = std::vector<std::optional<std::string>>;
+
     KnowledgeStore();
     ~KnowledgeStore();
     
@@ -45,16 +59,19 @@ public:
     [[nodiscard]] int execute(const std::string& sql, const std::string& p1, const std::string& p2, const std::string& p3, const std::string& p4);
     
     // Variadic execute for any number of string-convertible parameters
+    // (std::optional<std::string> binds SQL NULL).
     template <typename... Args>
         requires StringConvertible<Args...>
     [[nodiscard]] int execute(const std::string& sql, Args... params) {
-        std::vector<std::string> param_vec;
-        (..., param_vec.push_back(to_param(std::forward<Args>(params))));
-        return execute(sql, param_vec);
+        ParamList list;
+        (..., accumulate(list, std::forward<Args>(params)));
+        return execute_list(sql, list);
     }
-    
+
     // Query SQL and return results
     std::vector<std::vector<std::string>> query(const std::string& sql);
+    // Read with an explicit parameter list; an absent slot binds SQL NULL.
+    std::vector<std::vector<std::string>> query_list(const std::string& sql, const ParamList& params);
     std::vector<std::vector<std::string>> query(const std::string& sql, const std::vector<std::string>& params);
     std::vector<std::vector<std::string>> query(const std::string& sql, const std::string& p1);
     std::vector<std::vector<std::string>> query(const std::string& sql, const std::string& p1, const std::string& p2);
@@ -109,6 +126,20 @@ public:
     // for the caller to propagate (UpdateReport::error, FullScanResult::error,
     // InvalidationResult::error): the store is not a signalling-by-exception
     // module, so the existing return-code channels remain the error path.
+    [[nodiscard]] int execute_list(const std::string& sql, const ParamList& params);
+
+    // Accumulate one argument into a parameter list: a string/const char* becomes
+    // a present slot, an integral becomes its text form, an empty optional stays
+    // an absent slot (bind_params turns it into SQL NULL).
+    static void accumulate(ParamList& list, const std::string& value);
+    static void accumulate(ParamList& list, const char* value);
+    static void accumulate(ParamList& list, const std::optional<std::string>& value);
+    template <typename T>
+        requires std::integral<T>
+    static void accumulate(ParamList& list, T value) {
+        list.push_back(std::to_string(value));
+    }
+
     class Transaction {
     public:
         // Begins the scope immediately; explicit failure (begin_failed() +
@@ -124,13 +155,14 @@ public:
         // KnowledgeStore::execute() binds them. statement_ok() is the success
         // test (PRAGMAs answer with SQLITE_ROW).
         int exec(const std::string& sql, const std::vector<std::string>& params);
+        int exec_list(const std::string& sql, const ParamList& params);
 
         template <typename... Args>
             requires StringConvertible<Args...>
         int exec(const std::string& sql, Args... params) {
-            std::vector<std::string> param_vec;
-            (..., param_vec.push_back(to_param(std::forward<Args>(params))));
-            return exec(sql, param_vec);
+            ParamList list;
+            (..., accumulate(list, std::forward<Args>(params)));
+            return exec_list(sql, list);
         }
 
         // No-parameter statement (a PRAGMA, or a literal-only UPDATE).
@@ -207,6 +239,10 @@ private:
     // transactions (BEGIN/COMMIT) remain safe. Returns nullptr on failure.
     sqlite3_stmt* prepare_cached(const std::string& sql);
 
+    // Bind one slot: text when present, SQL NULL when absent. The null-bind
+    // rule lives in exactly one place (execute_list/exec_list below), so no
+    // caller can accidentally store a placeholder instead of unknown.
+    int bind_params(sqlite3_stmt* stmt, const ParamList& params);
     static std::string to_param(const std::string& s) { return s; }
     static std::string to_param(const char* s) { return std::string(s); }
     template <typename T>

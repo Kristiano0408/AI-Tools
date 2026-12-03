@@ -1,5 +1,7 @@
 #include "cpp_parser.h"
 #include "../parser.h"
+#include "call_decl_utils.h"
+#include "declaration_collector.h"
 #include "../../utils/perf_metrics.h"
 
 #include <tree_sitter/api.h>
@@ -37,45 +39,19 @@ struct TsTree {
     TsTree& operator=(const TsTree&) = delete;
 };
 
-// ---- helpers ----
-
-std::string node_text(TSNode node, const std::string& source) {
-    uint32_t start = ts_node_start_byte(node);
-    uint32_t end = ts_node_end_byte(node);
-    if (end <= start || end > source.size()) return "";
-    return source.substr(start, end - start);
-}
-
-// Collapse whitespace/newlines into a single line (signatures are often multi-line)
-std::string normalize(const std::string& s) {
-    std::string out;
-    out.reserve(s.size());
-    bool in_space = false;
-    for (char c : s) {
-        if (c == '\n' || c == '\r' || c == '\t' || c == ' ') {
-            if (!out.empty() && !in_space) {
-                out.push_back(' ');
-                in_space = true;
-            }
-        } else {
-            out.push_back(c);
-            in_space = false;
-        }
-    }
-    while (!out.empty() && out.back() == ' ') out.pop_back();
-    return out;
-}
-
-TSNode child_by_field(TSNode node, const char* field) {
-    return ts_node_child_by_field_name(node, field, static_cast<uint32_t>(strlen(field)));
-}
-
-bool node_is_named(TSNode node) {
-    // ts_node_child_by_field_name returns a null node when the field is absent;
-    // calling ts_node_is_named on it dereferences a null child pointer.
-    if (ts_node_is_null(node)) return false;
-    return ts_node_is_named(node);
-}
+// node_text / normalize / child_by_field / node_is_named come from
+// call_decl_utils.h: the C, C++ and CUDA parsers share one implementation of
+// every syntactic helper, so a fix to call-site or declaration reading lands
+// in exactly one place (PAR-02/PAR-03).
+using parser::detail::bare_tail;
+using parser::detail::call_arg_count;
+using parser::detail::call_site;
+using parser::detail::child_by_field;
+using parser::detail::has_parse_error;
+using parser::detail::CallSiteInfo;
+using parser::detail::node_is_named;
+using parser::detail::node_text;
+using parser::detail::normalize;
 
 // ---- C/C++ symbol extraction ----
 
@@ -84,12 +60,17 @@ public:
     CppSymbolVisitor(const std::string& source, FileMetadata& metadata, bool is_cpp)
         : source_(source), metadata_(metadata), is_cpp_(is_cpp) {}
 
-    void visit(TSNode node, const std::string& scope) {
+    void visit(TSNode node, const std::string& scope, bool in_class_body = false) {
         std::string type = ts_node_type(node);
 
         if (is_cpp_ && type == "namespace_definition") {
             TSNode name = child_by_field(node, "name");
-            std::string ns_name = node_is_named(name) ? node_text(name, source_) : "";
+            // PAR-03/docs/07 P2 minimal: an anonymous namespace has no name field.
+            // Spelling its scope as `::` collides with the global scope in every
+            // match ("summary_store::::Probe"), so scope-based matching cannot
+            // trust it. A unique <unnamed> marker keeps anon members addressable
+            // by identity without pretending to know their real name.
+            std::string ns_name = node_is_named(name) ? node_text(name, source_) : "<unnamed>";
             SymbolInfo sym;
             sym.name = ns_name;
             sym.symbol_type = "namespace";
@@ -116,7 +97,7 @@ public:
                 std::string child_scope = qualified(scope, node);
                 uint32_t count = ts_node_named_child_count(body);
                 for (uint32_t i = 0; i < count; ++i) {
-                    visit(ts_node_named_child(body, i), child_scope);
+                    visit(ts_node_named_child(body, i), child_scope, /*in_class_body=*/true);
                 }
             }
             return;
@@ -137,17 +118,25 @@ public:
         }
 
         if (type == "function_definition") {
-            emit_function(node, scope);
+            // A definition inside a class body is a member: its bare callees are
+            // implicit-`this` calls. A definition at namespace/file level is not.
+            emit_function(node, scope, in_class_body);
             return;
         }
 
         if (type == "declaration") {
+            // PAR-03/docs/07 P1-b minimal: a declaration tree-sitter could not
+            // fully parse yields no symbols at all — a name read from an
+            // ERROR/MISSING subtree is the bogus-symbol class docs/07 reports,
+            // and it would seed searches, summaries and the resolver.
+            if (has_parse_error(node)) return;
             emit_declaration(node, scope);
             return;
         }
 
         if (is_cpp_ && (type == "field_declaration" || type == "function_declaration" ||
                         type == "prototype_function_declaration")) {
+            if (has_parse_error(node)) return;
             emit_declaration(node, scope);
             return;
         }
@@ -187,10 +176,32 @@ private:
         sym.end_line = ts_node_end_point(node).row + 1;
         sym.scope = scope;
         sym.is_definition = node_is_named(child_by_field(node, "body"));
+        // PAR-03: the declared base list (C++ only; the C grammar has no
+        // base_class_clause). Syntax as written, error-guarded: a base clause in
+        // a subtree tree-sitter could not parse records NO bases — an empty
+        // list from a broken read is indistinguishable from 'no bases', and the
+        // resolver must never walk a hierarchy it cannot trust.
+        if (is_cpp_ && !has_parse_error(node)) {
+            uint32_t count = ts_node_child_count(node);
+            for (uint32_t i = 0; i < count; ++i) {
+                TSNode child = ts_node_child(node, i);
+                if (!node_is_named(child)) continue; // skip 'class'/'struct' keyword and declarator
+                if (std::string(ts_node_type(child)) != "base_class_clause") continue;
+                uint32_t named = ts_node_named_child_count(child);
+                for (uint32_t k = 0; k < named; ++k) {
+                    TSNode base = ts_node_named_child(child, k);
+                    const std::string bt = ts_node_type(base);
+                    if (bt == "type_identifier" || bt == "qualified_identifier" ||
+                        bt == "template_type") {
+                        sym.base_types.push_back(normalize(node_text(base, source_)));
+                    }
+                }
+            }
+        }
         metadata_.symbols.push_back(sym);
     }
 
-    void emit_function(TSNode node, const std::string& scope) {
+    void emit_function(TSNode node, const std::string& scope, bool in_class_body) {
         TSNode declarator = child_by_field(node, "declarator");
         if (!node_is_named(declarator)) return;
 
@@ -216,6 +227,11 @@ private:
         sym.end_line = ts_node_end_point(node).row + 1;
         sym.scope = scope;
         sym.is_definition = true;
+        // PAR-03: the declared parameter count of this function (arity), read
+        // from its parameter_list. -1 when a variadic `...` makes it unknowable.
+        // This is what lets a query narrow same-name candidates by written
+        // arity; selection by argument TYPE stays out of scope.
+        sym.arity = declared_parameter_count(declarator);
         metadata_.symbols.push_back(sym);
 
         // Symbol-level dependency edges: calls made inside this definition.
@@ -223,23 +239,74 @@ private:
         TSNode body = child_by_field(node, "body");
         if (node_is_named(body)) {
             std::string caller = scope.empty() ? sym.name : scope + "::" + sym.name;
-            collect_calls(body, caller);
+            collect_calls(body, caller, /*in_member_body=*/in_class_body);
         }
     }
 
-    void collect_calls(TSNode node, const std::string& caller) {
+    static int parameter_list_arity(TSNode params) {
+        int count = 0;
+        uint32_t named = ts_node_named_child_count(params);
+        for (uint32_t i = 0; i < named; ++i) {
+            TSNode child = ts_node_named_child(params, i);
+            const std::string t = ts_node_type(child);
+            // PAR-03: a variadic parameter makes the declared arity unknowable.
+            if (t == "variadic_parameter_declaration" || t == "variadic_parameter") return -1;
+            if (ts_node_is_error(child) || ts_node_is_missing(child)) return -1;
+            ++count;
+        }
+        return count;
+    }
+
+    int declared_parameter_count(TSNode declarator) {
+        TSNode params = child_by_field(declarator, "parameters");
+        if (!node_is_named(params)) return -1; // no recorded parameter list: unknown
+        return parameter_list_arity(params);
+    }
+
+    // PAR-02 (syntactic step): capture the call as written plus the receiver
+    // when present, so two calls sharing a bare tail ("objectA.execute" vs
+    // "objectB.execute") stay distinguishable. PAR-03 adds the written arity
+    // and the KIND of the receiver. Still no type analysis: everything below
+    // is Tree-sitter node structure, and what it records only becomes a claim
+    // through call_resolver's ladder — never here.
+    void collect_calls(TSNode node, const std::string& caller, bool in_member_body) {
         std::string t = ts_node_type(node);
 
         if (t == "function_definition") return; // inner function owns its calls
+        // PAR-03: a lambda is an inner scope boundary too. Before this, a
+        // lambda body's calls fell into the default recursion and were
+        // attributed to the enclosing function — wrong caller attribution.
+        // The lambda body records no edges (no caller identity is claimed for
+        // it); its captures/callee position are still read as receiver text.
+        if (t == "lambda_expression") return;
+
+        // PAR-03/docs/07 P1-b minimal: never derive a call edge from a subtree
+        // the parser could not parse. A bogus edge would seed the resolver.
+        if (has_parse_error(node)) return;
 
         if (t == "call_expression") {
             TSNode fn = child_by_field(node, "function");
-            std::string callee = callee_name(fn);
-            if (!callee.empty()) {
+            CallSiteInfo site = call_site(fn, source_);
+            // PAR-03: an implicit-`this` member call — `run()` spelled bare
+            // inside a member function body. The grammar gives no `this` node;
+            // the fact is the position: a direct callee inside a class member's
+            // body. Recorded as receiver_kind "this" so the resolver can read
+            // it as <enclosing scope>::<callee> instead of guessing.
+            if (site.kind == "direct" && in_member_body && site.receiver.empty() &&
+                site.qualified.find("::") == std::string::npos) {
+                site.receiver = "this";
+                site.receiver_kind = "this";
+            }
+            if (!site.bare.empty()) {
                 SymbolDependency dep;
                 dep.caller = caller;
-                dep.callee = callee;
+                dep.callee = site.bare;
+                dep.callee_qualified = site.qualified;
+                dep.receiver = site.receiver;
+                dep.call_kind = site.kind;
                 dep.line = ts_node_start_point(node).row + 1;
+                dep.arg_count = call_arg_count(node);
+                dep.receiver_kind = site.receiver_kind;
                 metadata_.symbol_deps.push_back(dep);
             }
             // fall through to also capture nested calls in the arguments
@@ -247,22 +314,8 @@ private:
 
         uint32_t count = ts_node_named_child_count(node);
         for (uint32_t i = 0; i < count; ++i) {
-            collect_calls(ts_node_named_child(node, i), caller);
+            collect_calls(ts_node_named_child(node, i), caller, in_member_body);
         }
-    }
-
-    std::string callee_name(TSNode fn) {
-        if (!node_is_named(fn)) return "";
-        std::string ft = ts_node_type(fn);
-        if (ft == "identifier" || ft == "qualified_identifier" || ft == "field_identifier" ||
-            ft == "destructor_name" || ft == "operator_name" || ft == "template_function_id") {
-            return node_text(fn, source_);
-        }
-        if (ft == "field_expression") { // obj.method(...) / obj->method(...)
-            TSNode attr = child_by_field(fn, "field");
-            if (node_is_named(attr)) return node_text(attr, source_);
-        }
-        return "";
     }
 
     std::string function_signature(TSNode func_node) {
@@ -294,6 +347,21 @@ private:
                 sym.end_line = ts_node_end_point(node).row + 1;
                 sym.scope = scope;
                 sym.is_declaration = true;
+                // PAR-03: declared arity of a prototype, from its parameter_list
+                // node when the grammar produced one. A K&R C declarator without
+                // a parameter list records -1 (unknown), never an invented 0.
+                TSNode params = child_by_field(node, "parameters");
+                if (!node_is_named(params)) {
+                    uint32_t child_count = ts_node_child_count(node);
+                    for (uint32_t c = 0; c < child_count; ++c) {
+                        TSNode ch = ts_node_child(node, c);
+                        if (node_is_named(ch) && std::string(ts_node_type(ch)) == "parameter_list") {
+                            params = ch;
+                            break;
+                        }
+                    }
+                }
+                sym.arity = node_is_named(params) ? parameter_list_arity(params) : -1;
                 metadata_.symbols.push_back(sym);
             }
             return;
@@ -421,6 +489,15 @@ FileMetadata parse_cpp(const std::string& file_path, const std::string& content)
     uint32_t count = ts_node_named_child_count(root);
     for (uint32_t i = 0; i < count; ++i) {
         visitor.visit(ts_node_named_child(root, i), "");
+    }
+
+    // PAR-03: declared names with their types (locals, parameters, fields,
+    // globals, aliases) come from a dedicated pass over the same tree, shared
+    // verbatim with the CUDA parser (declaration_collector.cpp): one
+    // implementation of declaration reading for both C++-family grammars.
+    {
+        PERF_SCOPE("parser.collect_declarations.cpp");
+        detail::collect_declarations(root, content, metadata);
     }
 
     // Dependencies (#include)

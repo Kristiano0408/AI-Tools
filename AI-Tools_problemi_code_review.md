@@ -40,8 +40,8 @@ individuati, organizzandoli per priorità.
 | MCP-02 | Risolto                             | Tool API           | La descrizione di alcune ricerche non corrisponde al comportamento effettivo |
 | MCP-03 | Risolto                               | Context efficiency | `file_content` restituisce il file intero se non vengono specificati intervalli |
 | PAR-01 | Risolto                             | Parser             | Il fallback regex per linguaggi non riconosciuti non risulta raggiungibile nel flusso ordinario |
-| PAR-02 | Media                               | Call graph         | Le chiamate sono risolte principalmente per nome e possono essere ambigue |
-| PAR-03 | Media                               | Call graph         | La ricerca SQL con `LIKE` può produrre corrispondenze imprecise |
+| PAR-02 | Risolto (risoluzione statica dichiarata) | Call graph | Receiver `this`/dichiarati, identità qualificate e basi dichiarate; limiti semantici espliciti |
+| PAR-03 | Risolto                             | Call graph         | Tier SQL etichettati e short-circuit; `substring` solo ultimo fallback, mai silenzioso |
 | FS-01  | Media                               | Filesystem         | La scansione incrementale continua a dover attraversare e verificare i file |
 | FS-02  | Media                               | Filesystem         | Le esclusioni delle directory non equivalgono a una gestione completa di `.gitignore` |
 | SEC-01 | Risolto (isolamento OS escluso)   | Sicurezza          | `execute` ora bounded (limiti, timeout, cap output) ma resta non sandbox |
@@ -716,7 +716,8 @@ include un hint; il qualified name compare nell'output quando differisce dal
 nome bare. Le descrizioni di `repository_search`, `dependency_graph` e
 `code_analysis`, i JSON Schema e `docs/05-tools.md` sono stati riallineati al
 comportamento. Il call graph resta name-based e la descrizione dichiara che non
-risolve overload semanticamente (PAR-02).
+risolve overload semanticamente (PAR-02). *(Aggiornato poi dallo step sintattico
+PAR-02 del 2026-12-01: la formulazione attuale del call graph è quella di PAR-02.)*
 
 ------------------------------------------------------------------------
 
@@ -872,6 +873,24 @@ suggerita dalla documentazione.
 
 **Priorità: Media**
 
+> **Risolto (2026-12-02) — risoluzione statica leggera, senza dipendenze nuove.**
+> L'indexer persiste fatti single-file (callee scritto, receiver/kind, riga, arità,
+> tipi dichiarati, alias e basi dichiarate); `call_resolver` li risolve a query time solo
+> contro simboli live. Nessuna risoluzione cross-file persistita: DEP-03 resta invariato.
+> C/C++/CUDA possono risolvere `this`, receiver dichiarati, identità qualificate e basi
+> dichiarate con BFS limitata. Una sola candidata può risolvere; più candidate producono
+> identità in `candidates[]`, mai una scelta. L'arità può restringere (`narrowed_arity`)
+> ma non seleziona per tipo argomento.
+> L'API MCP mantiene gli array `callers`/`callees` e aggiunge `resolution`, `match_mode`,
+> `ambiguous`, `candidates`, `unresolved_reasons`, `limitation`; `include_edges=true`
+> aggiunge i fatti strutturati per edge. `symbol_search` mantiene `callers` e aggiunge
+> `caller_edges` con tier e stato per ogni edge.
+> Limiti dichiarati: niente overload per tipo argomento, deduzione `auto`/typedef/template,
+> function pointer, receiver calcolati o dispatch oltre basi dichiarate; Python/regex
+> spelling-only; niente call graph transitivo. Clang e `compile_commands.json` restano
+> opzionali e fuori scope.
+> Copertura: `test_call_graph_quality.cpp`, `test_store.cpp`, `test_tools.cpp`.
+
 ### Comportamento osservato
 
 L'estrazione delle chiamate tramite Tree-sitter individua le call
@@ -909,6 +928,12 @@ hash; - informazioni sul receiver; - risoluzione opzionale basata su
 Non presentare il grafo corrente come call graph semanticamente
 completo.
 
+### Intervento applicato
+
+La risoluzione dichiarata e i tier sono implementati e misurati. Il grafo non
+viene presentato come semanticamente completo; i limiti non implementati sono
+restituiti nell'envelope e restano documentati nei tool e nel README.
+
 ------------------------------------------------------------------------
 
 ## PAR-03 --- Query `LIKE` potenzialmente ambigue
@@ -933,6 +958,17 @@ normalizzata; - tipo di relazione esplicito.
 Se il matching approssimativo resta necessario, il risultato dovrebbe
 indicare il livello di confidenza e non essere confuso con una
 risoluzione certa.
+
+### Intervento applicato (2026-12-02)
+
+Rimosso il predicato misto `col = ? OR col LIKE ?` dal call graph. I tier sono
+separati e short-circuit (`exact_call_site_spelling`, `qualified_identity`,
+`bare_exact`, `declaration_resolved`, `base_declared`, `by_tail`, `substring`);
+`substring` è ultimo, nominato in `match_mode` e accompagnato da hint. La query
+bare non entra nel tier di identità qualificata e non può fermarsi su un solo
+edge bare nascondendo gli altri caller esatti. Il fixture misura `execute`:
+legacy `TP=5 FP=1 FN=0` (precisione 0,8333, recall 1,0); finale `TP=5 FP=0 FN=0`
+(precisione/recall 1,0).
 
 ------------------------------------------------------------------------
 
@@ -1149,7 +1185,7 @@ problemi individuati.
 | T-06 | Due summary distinte per due funzioni dello stesso file (DONE: `run_symbol_summary_tests`, SUM-01) | Alta |
 | T-07 | Repository summary dopo modifica dei sorgenti (DONE: `run_repo_summary_tests`, SUM-02 MCP e revival per revisione) | Alta |
 | T-08 | Errore SQLite durante una transazione (DONE: `run_db_transaction_tests`) | Alta |
-| T-09 | Overload e metodi omonimi nel call graph | Media |
+| T-09 | Overload e metodi omonimi: arity narrowing dichiarato, stessa arità ambigua, receiver distinti e query exact site (DONE: `run_call_graph_quality_tests`, `test_tools.cpp`; scelta per tipo argomento resta fuori scope) | Media |
 | T-10 | Directory generate e regole `.gitignore` | Media |
 | T-11 | Processo `execute` terminato da un segnale (DONE: test_tools "termination classified as signaled", SEC-02; con timeout/orfani, spawn_failed e kill switch SEC-01) | Media |
 | T-12 | Modifica concorrente durante parsing/hash (DONE: run_snapshot_consistency_tests) | Media |
@@ -1168,6 +1204,10 @@ problemi individuati.
 | T-25 | `symbol_source` risolve identità qualificata con hash del corpo; rifiuta ambiguità con `candidates[]` (MCP-04, DONE: test_store / test_tools "symbol_source") | Alta |
 | T-26 | `symbol_source` rifiuta file modificato con `stale_file_index` per hash (IDX-04); self-heal o reindicizzazione ripristina la freschezza (MCP-04, DONE: test_store / test_tools) | Alta |
 | T-27 | Riga pre-SUM-01 senza hash memorizzato: hash calcolato ma `body_hash_verified:false`, certificato al re-index (MCP-04, DONE: test_store "legacy row") | Media |
+| T-28 | Fixture call graph: exact site, `this`, receiver calcolato, overload narrowing/ambiguità, Python spelling-only, precision/recall (DONE: `run_call_graph_quality_tests`) | Alta |
+| T-29 | Envelope call graph: `resolution`, `match_mode`, ambiguity, candidates, unresolved reasons e limitation (DONE: `test_tools.cpp`) | Alta |
+| T-30 | `include_edges=true` restituisce facts strutturati; argomento con tipo errato rifiutato (DONE: `test_tools.cpp`) | Alta |
+| T-31 | `symbol_search` conserva `callers` e annota ogni edge in `caller_edges` (DONE: `test_tools.cpp`) | Media |
 
 ### Nota sui test esistenti
 

@@ -94,8 +94,11 @@ Identificate dall'analisi di profilazione (`AI_TOOLS_DEBUG=ON`):
 
 - [ ] **Supporto Linguaggi Aggiuntivi**:
   - Aggiungere grammatiche per linguaggi diffusi: JavaScript / TypeScript, Rust, Go.
-- [ ] **Miglioramento Call Graph (Risoluzione Chiamate C++)**:
-  - Gestire meglio i metodi sovraccarichi (overloading) e la risoluzione dei tipi per le chiamate polimorfiche.
+- [x] **Miglioramento Call Graph — PAR-02/PAR-03 (passo statico dichiarato)**:
+  - Fatti di call-site, arità, receiver e dichiarazioni persistiti; tier etichettati e risoluzione query-time C/C++/CUDA con ambiguità senza guessing.
+  - Golden fixture precision/recall: legacy LIKE 0.8333/1.0, resolver 1.0/1.0.
+  - Limiti aperti: overload per tipo argomento, deduzione `auto`/typedef/template, function pointer e dispatch oltre basi dichiarate.
+  - **Passo opzionale successivo:** backend Clang via `compile_commands.json` (fuori scope corrente).
 - [ ] **Cancellazione richieste (`notifications/cancelled`)**:
   - Gestire la notifica di cancellazione se l'agente o l'utente interrompe una ricerca o un'indicizzazione lunga.
 

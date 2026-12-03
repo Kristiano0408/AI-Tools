@@ -48,7 +48,7 @@ const json& tool_schemas() {
         },
         {
             "name": "symbol_search",
-            "description": "Search indexed symbols by name: exact qualified_name first, then exact bare name, then substring of either. Returns only the strongest matching tier and reports match_mode; the qualified spelling shown in the results is the exact `symbol` argument accepted by `symbol_summary` and `symbol_source` to target that symbol unambiguously; substring results are approximate leads, not an identity claim. symbol_type filters candidates. With repo_id it also returns name-based call-graph callers; semantic overload resolution is not provided. Without repo_id, results are scoped to MCP workspace roots, or all registered repositories when no roots were announced. Only declared arguments are accepted.",
+            "description": "Search indexed symbols by name: exact qualified_name first, then exact bare name, then substring of either. Returns only the strongest matching tier and reports match_mode; the qualified spelling shown in the results is the exact `symbol` argument accepted by `symbol_summary` and `symbol_source` to target that symbol unambiguously; substring results are approximate leads, not an identity claim. symbol_type filters candidates. With repo_id it also returns call-graph callers resolved by qualified name and recorded receiver (syntactic; member calls are annotated 'via <receiver>'); semantic overload resolution is not provided. Without repo_id, results are scoped to MCP workspace roots, or all registered repositories when no roots were announced. Only declared arguments are accepted.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -98,7 +98,7 @@ const json& tool_schemas() {
         },
         {
             "name": "dependency_graph",
-            "description": "Dependency analysis from the persisted graph. File queries traverse include/import edges: direction=out returns what the file depends on; direction=in returns files that depend on it; both returns both. depth=1 is direct; depth>1 traverses transitively in both directions with a safety cap, reported if reached. With symbol, returns direct name-based call-graph callers/callees; depth>1 is not applied and the response says so. Provide file_path or symbol (symbol queries require repo_id). Only declared arguments are accepted.",
+            "description": "Dependency analysis from the persisted graph. File queries traverse include/import edges: direction=out returns what the file depends on; direction=in returns files that depend on it; both returns both. depth=1 is direct; depth>1 traverses transitively in both directions with a safety cap, reported if reached. With symbol, queries direct call-graph callers/callees using PAR-02/PAR-03 resolution tiers (exact call-site, qualified identity, bare exact, declaration resolution, declared base, tail, substring). Returns callers/callees formatted with 'via <receiver/base>', overall resolution state, match_mode tier, candidate identities when ambiguous, unresolved limitation counts, and structured edges[] when include_edges=true. Type resolution is C/C++/CUDA only; Python and regex languages report spelling. Overload by argument type, templates, function pointers and indirect calls are not resolved (see limitation). depth>1 is not applied on symbol queries and the response says so. Provide file_path or symbol (symbol queries require repo_id). Only declared arguments are accepted.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -108,6 +108,7 @@ const json& tool_schemas() {
                     "path": {"type": "string", "description": "Repository root used to resolve the target repository when repo_id is omitted."},
                     "direction": {"type": "string", "enum": ["in", "out", "both"], "description": "out=dependencies of the target; in=dependents of the target; both=both directions."},
                     "depth": {"type": "integer", "description": "Traversal depth (1=direct, >1=transitive)"},
+                    "include_edges": {"type": "boolean", "description": "When true, includes structured edges[] with resolution state, line and call details"},
                     "limit": {"type": "integer", "description": "Max edges per array (default 100)"},
                     "offset": {"type": "integer", "description": "Result offset for pagination"}
                 }

@@ -47,6 +47,7 @@ src/
 │   │   ├── cuda_parser.cpp/.h    ← AST CUDA: kernel __global__/__device__
 │   │   └── python_parser.cpp/.h  ← AST Python: classi, def, async def
 │   ├── dependency_graph.cpp/.h   ← query grafo: file e call graph simboli
+│   ├── call_resolver.cpp/.h      ← tier e risoluzione dichiarata query-time del call graph
 │   ├── symbol_index.cpp/.h       ← query sui simboli indicizzati
 │   └── summary_store.cpp/.h      ← riassunti semantici con validità hash
 └── utils/

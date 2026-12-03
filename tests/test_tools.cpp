@@ -519,9 +519,20 @@ int main() {
         // Symbol-level call graph
         json symdeps = unwrap(tools::call_tool("dependency_graph", {{"repo_id", repo.repo_id}, {"symbol", "greet"}, {"direction", "both"}}), err);
         check(!err, "symbol dependency query succeeds");
+        check(symdeps.contains("resolution") && symdeps.contains("match_mode") &&
+                  symdeps.contains("ambiguous") && symdeps.contains("candidates") &&
+                  symdeps.contains("unresolved_reasons") && symdeps.contains("limitation"),
+              "call graph exposes resolution, tier, ambiguity, reasons and limitations");
         bool greet_caller = false;
         for (const auto& c : symdeps["callers"]) if (c.get<std::string>().find("main") != std::string::npos) greet_caller = true;
         check(greet_caller, "symbol callers found (main -> greet)");
+        check(!symdeps["edges"].is_array(), "structured edges stay omitted unless include_edges is true");
+        json symdeps_edges = unwrap(tools::call_tool("dependency_graph", {{"repo_id", repo.repo_id}, {"symbol", "greet"}, {"direction", "in"}, {"include_edges", true}}), err);
+        check(!err && symdeps_edges["edges"].is_array() && !symdeps_edges["edges"].empty() &&
+                  symdeps_edges["edges"][0].contains("state") && symdeps_edges["edges"][0].contains("call_line"),
+              "include_edges returns structured call facts and resolution state");
+        json bad_include_edges = unwrap(tools::call_tool("dependency_graph", {{"repo_id", repo.repo_id}, {"symbol", "greet"}, {"include_edges", "yes"}}), err);
+        check(err, "include_edges rejects a value of the wrong type");
 
         json callees = unwrap(tools::call_tool("dependency_graph", {{"repo_id", repo.repo_id}, {"symbol", "main"}, {"direction", "out"}}), err);
         bool greet_callee = false;
@@ -998,6 +1009,11 @@ public:
 };
 void Widget::draw() { resize(); }
 void Widget::resize() { repaint(); }
+Widget* make_widget();
+void use_indirect() { make_widget()->resize(); }
+void overload(int);
+void overload(double);
+void use_overload() { overload(1); }
 void repaint() {}
 }
 )cpp");
@@ -1020,6 +1036,70 @@ void repaint() {}
         bool found_fully = false;
         for (const auto& c : fully["callers"]) if (c.get<std::string>().find("draw") != std::string::npos) found_fully = true;
         check(found_fully, "fully-qualified lookup resolves through bare fallback");
+
+        json overloads = unwrap(tools::call_tool("dependency_graph",
+            {{"repo_id", repo.repo_id}, {"symbol", "overload"}, {"direction", "in"}}), err);
+        check(!err && overloads.value("ambiguous", false) &&
+                  overloads.value("resolution", "") == "ambiguous" &&
+                  overloads["candidates"].is_array() && !overloads["candidates"].empty(),
+              "ambiguous overload envelope reports candidates and never picks one");
+
+        json indirect = unwrap(tools::call_tool("dependency_graph",
+            {{"repo_id", repo.repo_id}, {"symbol", "Widget::resize"}, {"direction", "in"}}), err);
+        bool indirect_reason = false;
+        for (const auto& reason : indirect["unresolved_reasons"])
+            if (reason.value("reason", "") == "indirect_receiver" && reason.value("count", 0) > 0)
+                indirect_reason = true;
+        check(!err && indirect_reason, "unresolved indirect call reason is aggregated in the MCP envelope");
+
+        // PAR-02: a query spelled like the call site resolves exactly against
+        // the recorded spelling and names the receiver, so objectA's and
+        // objectB's same-named method stay two distinguishable answers.
+        write_file(repo_root + "/receivers.cpp", R"cpp(
+struct Runner { void execute(); };
+void drive_a(Runner objectA) { objectA.execute(); }
+void drive_b(Runner objectB) { objectB.execute(); }
+)cpp");
+        unwrap(tools::call_tool("index", {{"repo_id", repo.repo_id}, {"file_path", repo_root + "/receivers.cpp"}}), err);
+        json exact_site = unwrap(tools::call_tool("dependency_graph",
+            {{"repo_id", repo.repo_id}, {"symbol", "objectA.execute"}, {"direction", "in"},
+             {"include_edges", true}}), err);
+        check(!err, "call-site spelling query succeeds");
+        bool only_a = !exact_site["callers"].empty();
+        for (const auto& c : exact_site["callers"]) {
+            if (c.get<std::string>().find("objectB") != std::string::npos) only_a = false;
+            if (c.get<std::string>().find("via objectA") != std::string::npos) only_a = only_a && true;
+        }
+        check(only_a, "PAR-02: exact call-site query returns only objectA's edge, annotated via objectA");
+        check(exact_site["edges"].is_array() && !exact_site["edges"].empty() &&
+                  exact_site["edges"][0].value("via", "") == "objectA",
+              "structured exact-site edge retains its via receiver");
+        json bare_site = unwrap(tools::call_tool("dependency_graph",
+            {{"repo_id", repo.repo_id}, {"symbol", "execute"}, {"direction", "in"}}), err);
+        bool both_visible = false, both_receivers = false;
+        bool saw_a = false, saw_b = false;
+        for (const auto& c : bare_site["callers"]) {
+            std::string s = c.get<std::string>();
+            if (s.find("drive_a") != std::string::npos) saw_a = true;
+            if (s.find("drive_b") != std::string::npos) saw_b = true;
+            if (s.find("via objectA") != std::string::npos || s.find("via objectB") != std::string::npos) both_receivers = true;
+        }
+        both_visible = saw_a && saw_b;
+        check(both_visible, "PAR-02: bare query still shows both same-tail callers (no edge lost)");
+        check(both_receivers, "PAR-02: bare query annotates each call site with its recorded receiver");
+        json edge_page = unwrap(tools::call_tool("dependency_graph",
+            {{"repo_id", repo.repo_id}, {"symbol", "execute"}, {"direction", "in"},
+             {"include_edges", true}, {"limit", 1}, {"offset", 1}}), err);
+        check(!err && edge_page["edges"].size() == 1 && edge_page.value("edges_total", 0) >= 2 &&
+                  edge_page.value("edges_returned", 0) == 1,
+              "include_edges respects limit/offset pagination");
+        json annotated_search = unwrap(tools::call_tool("symbol_search",
+            {{"repo_id", repo.repo_id}, {"name", "Runner::execute"}}), err);
+        check(!err && annotated_search["caller_edges"].is_array() &&
+                  !annotated_search["caller_edges"].empty() &&
+                  annotated_search["caller_edges"][0].contains("resolution") &&
+                  annotated_search["caller_edges"][0].contains("match_mode"),
+              "symbol_search annotates callers with resolution and tier");
     }
 
     // ---- symbol_summary (SUM-01) ----

@@ -3,3 +3,4 @@ build-release/
 build-*
 .vscode/c_cpp_properties.json
 cose_da_fare.txt
+notes/

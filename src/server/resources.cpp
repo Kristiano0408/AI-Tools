@@ -475,8 +475,17 @@ json read_repo_index(const repository::RepoInfo& repo, knowledge_store::Knowledg
     body["root_path"] = repo.root_path;
     body["updated_at"] = repo.updated_at;
 
+    // FS-01: files_indexed is COUNTed here instead of read from the stored
+    // column. index_snapshot() used to recompute that count once per indexed
+    // file to keep the column current, which was the dominant cost of a full
+    // scan (80% of its SQL, O(N^2) in the repository size). Per-file writes
+    // no longer maintain it, so a reader that wants a live number asks for one,
+    // and a reader that asks once per overview read pays for exactly that.
     auto state = store.query(
-        "SELECT status, files_indexed, files_total, last_full_index_at FROM indexing_state WHERE repo_id = ?",
+        "SELECT s.status, "
+        "(SELECT COUNT(*) FROM files f WHERE f.repo_id = s.repo_id AND f.is_deleted = 0), "
+        "s.files_total, s.last_full_index_at "
+        "FROM indexing_state s WHERE s.repo_id = ?",
         repo.repo_id);
     if (state.empty()) {
         body["index_status"] = "not_indexed";

@@ -39,6 +39,61 @@ bool indexable_extension(const std::string& path) {
     return parser::get_language_from_extension(path_utils::get_extension(path)) != "unknown";
 }
 
+// ---------------------------------------------------------------------------
+// FS-01 baseline instrumentation for the walk (measure only).
+//
+// scan_indexable_files() filters a directory entry AFTER the iterator has
+// reached it, so its cost is spread across three questions we currently cannot
+// answer from the outside:
+//   1. how many entries the iterator actually yields (the walk reaches
+//      everything, including trees its own filter will discard),
+//   2. how much of that is directory entries (each one is descended into),
+//   3. which filter rejects what: not a regular file, an excluded directory,
+//      an extension no parser owns.
+// Without these numbers, "the walk is too slow" is a guess: pruning a tree
+// could save nothing if the time is in the canonicalisation of the kept files,
+// and it could save everything if the time is in .git/ or build-*.
+//
+// The tally is compiled into no-ops unless AI_TOOLS_DEBUG is on: release
+// builds run the identical statements as before, with an empty struct and
+// macro-expanded-to-nothing increments. Nothing here changes which files the
+// scan returns, nor in which order.
+// ---------------------------------------------------------------------------
+#ifdef AI_TOOLS_DEBUG
+
+struct WalkTally {
+    uint64_t entries_yielded = 0;
+    uint64_t directory_entries = 0;   // every directory yields a recursive descent
+    uint64_t not_regular = 0;         // symlinks, fifos, sockets, ...
+    uint64_t excluded_dir = 0;        // regular files under /build/, /.git/, ...
+    uint64_t no_owner_extension = 0;  // regular files no parser claims
+    uint64_t kept = 0;                // what the scan hands back
+
+    ~WalkTally() {
+        PERF_VALUE("indexer.walk.entries_yielded", entries_yielded);
+        PERF_VALUE("indexer.walk.directory_entries", directory_entries);
+        PERF_VALUE("indexer.walk.rejected_not_regular", not_regular);
+        PERF_VALUE("indexer.walk.rejected_excluded_dir", excluded_dir);
+        PERF_VALUE("indexer.walk.rejected_no_owner_extension", no_owner_extension);
+        PERF_VALUE("indexer.walk.kept", kept);
+    }
+};
+
+#define WALK_TALLY(tally, field) (++(tally).field)
+
+#else // AI_TOOLS_DEBUG
+
+// In a release build the tally has no fields and the macro has no work: both
+// stay defined so the walk reads identically in every build. The macro keeps
+// its argument (discarded with (void)) so an unused tally never becomes a
+// -Wunused-variable warning, and the walk body stays byte-for-byte the same
+// shape as the instrumented build.
+struct WalkTally {};
+
+#define WALK_TALLY(tally, field) ((void)(tally), (void)"#field")
+
+#endif
+
 std::string canonical_path(const std::string& path) {
     std::error_code ec;
     std::filesystem::path abs = std::filesystem::weakly_canonical(path, ec);
@@ -540,11 +595,32 @@ RepoScan scan_indexable_files(const std::string& root_path, int limit) {
         root, std::filesystem::directory_options::skip_permission_denied, ec);
     if (ec) return scan; // ok = false: the repository could not be walked
 
+    WalkTally tally;
     for (const auto& entry : it) {
-        if (!entry.is_regular_file()) continue;
+        WALK_TALLY(tally, entries_yielded);
+        if (entry.is_directory()) {
+            // A directory entry is what makes the iterator descend: the number
+            // of them is the number of subtrees walked, whether or not anything
+            // inside is indexable. Directories are counted apart from the other
+            // non-regular entries so "rejected_not_regular" stays meaning
+            // symlinks, fifos, sockets and other things a walk must not follow.
+            WALK_TALLY(tally, directory_entries);
+            continue;
+        }
+        if (!entry.is_regular_file()) {
+            WALK_TALLY(tally, not_regular);
+            continue;
+        }
         std::string path = entry.path().string();
-        if (in_skipped_directory(path)) continue;
-        if (!indexable_extension(path)) continue;
+        if (in_skipped_directory(path)) {
+            WALK_TALLY(tally, excluded_dir);
+            continue;
+        }
+        if (!indexable_extension(path)) {
+            WALK_TALLY(tally, no_owner_extension);
+            continue;
+        }
+        WALK_TALLY(tally, kept);
         scan.files.push_back(canonical_path(path));
         if (limit > 0 && static_cast<int>(scan.files.size()) > limit) {
             scan.over_limit = true;
@@ -695,29 +771,87 @@ bool needs_indexing(knowledge_store::KnowledgeStore& store, const std::string& f
     return needs_indexing(store, file_path, repo_id, nullptr);
 }
 
+// ---------------------------------------------------------------------------
+// FS-01 baseline: needs_indexing()'s two halves, measured apart.
+//
+// The check costs two very different things for one file: a single indexed
+// SELECT, then a full read plus SHA-256 of the bytes on disk. One aggregate
+// probe ("indexer.needs_indexing") cannot say which of them dominates a scan,
+// and the two have completely different fixes (row caching vs. a stat/mtime
+// fast path). So the body is split into:
+//
+//   lookup_file_record()  the SELECT and the cheap structural answers
+//   hash_and_compare()    the read + SHA-256, timed on its own
+//
+// needs_indexing() stays a wrapper over the same two steps in the same order
+// with the same conditions: same public signature, same returns, same
+// PERF_COUNTER names as before. The only thing added is the split, so the
+// numbers below can finally attribute the time.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// What the SELECT half alone answered. No file I/O happens above it.
+struct RecordLookup {
+    bool found = false;      // a row exists for this repo+path
+    bool tombstoned = false; // the file left once and came back (IDX-02)
+    bool marked_stale = false;
+    std::string stored_hash; // the hash the index currently claims for it
+};
+
+// Split half 1: the one indexed lookup and the flags that can answer "needs
+// re-indexing" without touching the file.
+RecordLookup lookup_file_record(knowledge_store::KnowledgeStore& store,
+                                const std::string& file_path, const std::string& repo_id) {
+    PERF_SCOPE("indexer.needs_indexing.lookup");
+    RecordLookup lookup;
+    auto rows = store.query(
+        "SELECT content_hash, stale, is_deleted FROM files WHERE repo_id = ? AND path = ?",
+        repo_id, file_path);
+
+    if (rows.empty()) return lookup; // not indexed yet: needs re-indexing
+
+    lookup.found = true;
+    if (rows[0].size() >= 3 && rows[0][2] == "1") lookup.tombstoned = true;
+    if (rows[0].size() >= 2 && rows[0][1] == "1") lookup.marked_stale = true;
+    if (!rows[0].empty()) lookup.stored_hash = rows[0][0];
+    return lookup;
+}
+
+// Split half 2: read the file and hash it, timed on its own. Returns the hash
+// of what it just read ("" when unreadable) and whether it disagrees with
+// `stored_hash`.
+bool hash_and_compare(const std::string& file_path, const std::string& stored_hash,
+                      std::string* out_hash) {
+    PERF_SCOPE("indexer.needs_indexing.hash");
+    // Hashing is the expensive half for a fresh file: it reads every byte and
+    // runs SHA-256. content_hasher counts the bytes, this probe counts the time.
+    std::string current_hash = content_hasher::compute_file_hash(file_path);
+    if (out_hash) *out_hash = current_hash;
+    return current_hash != stored_hash;
+}
+
+} // namespace
+
 bool needs_indexing(knowledge_store::KnowledgeStore& store, const std::string& file_path,
                     const std::string& repo_id, std::string* out_hash) {
     PERF_SCOPE("indexer.needs_indexing");
-    // Check if file exists in files table
-    auto rows = store.query(
-        "SELECT content_hash, stale, is_deleted FROM files WHERE repo_id = ? AND path = ?",
-        repo_id, file_path
-    );
+    const RecordLookup lookup = lookup_file_record(store, file_path, repo_id);
 
-    if (rows.empty()) {
+    if (!lookup.found) {
         PERF_COUNTER("indexer.needs_indexing.not_indexed");
         return true; // Not indexed yet
     }
 
     // A tombstoned record (IDX-02) is not live knowledge: the file is back on
     // disk, so it must be re-indexed, which resurrects the record.
-    if (rows[0].size() >= 3 && rows[0][2] == "1") {
+    if (lookup.tombstoned) {
         PERF_COUNTER("indexer.needs_indexing.was_tombstoned");
         return true;
     }
 
     // Explicitly marked stale (e.g. transitive header invalidation)
-    if (rows[0].size() >= 2 && rows[0][1] == "1") {
+    if (lookup.marked_stale) {
         PERF_COUNTER("indexer.needs_indexing.marked_stale");
         return true;
     }
@@ -726,9 +860,7 @@ bool needs_indexing(knowledge_store::KnowledgeStore& store, const std::string& f
     // scan loop that has to re-index can reuse it: without this, a changed
     // file gets read once for the comparison and again inside index_file
     // (IDX-03's double-read shape reappearing at loop level).
-    std::string current_hash = content_hasher::compute_file_hash(file_path);
-    if (out_hash) *out_hash = current_hash;
-    bool changed = rows[0][0] != current_hash;
+    const bool changed = hash_and_compare(file_path, lookup.stored_hash, out_hash);
     PERF_COUNTER(changed ? "indexer.needs_indexing.hash_changed"
                          : "indexer.needs_indexing.hash_unchanged");
     return changed;
@@ -1226,16 +1358,46 @@ UpdateReport index_snapshot(knowledge_store::KnowledgeStore& store, const std::s
     // stays 'partial' until a completed index_repository() scan records a
     // coverage snapshot (full_index_covered); once such a snapshot exists the
     // scan status is preserved and only the tracked-record count is refreshed.
-    static const char* kTrackedCount =
-        "(SELECT COUNT(*) FROM files WHERE repo_id = ? AND is_deleted = 0)";
+    //
+    // FS-01 (measured): files_indexed used to be recomputed here with
+    //   (SELECT COUNT(*) FROM files WHERE repo_id = ? AND is_deleted = 0)
+    // TWICE per indexed file — once seeding the VALUES, once in the
+    // ON CONFLICT branch. That count scans the whole repository's table, so a
+    // full re-index re-scanned it once per file: O(N^2). Measured on the
+    // 5k-file fixture it was 6700ms of 8352ms total SQL time (80%), and the
+    // cold scan's cost per file roughly DOUBLED every time the fixture
+    // doubled (478us/file at 1k, 730 at 2k, 1250 at 4k).
+    //
+    // The per-file COUNT is simply dropped. No incremental counter replaces
+    // it, deliberately:
+    //
+    //   - Nothing consumes a per-file count. repo_coverage() derives
+    //     files_indexed from its own tracked_files() set (cov.files_indexed =
+    //     tracked.size()) and validates the scan's snapshot from
+    //     full_index_covered, which only a completed full scan writes. The
+    //     'file_coverage' resource and the index_status action read that
+    //     snapshot, not this column.
+    //   - Every cheap alternative needs the same fact 'did this write create
+    //     or resurrect a live row', and the cheap ways to get it are not
+    //     sound here. files.is_deleted cannot answer it: the write above has
+    //     already cleared is_deleted. sqlite's changes() is connection-global
+    //     rather than per-statement, and dozens of symbols/dependencies writes
+    //     sit between those statements and this point, so reading it here would
+    //     classify some other write. A +1/-1 running counter would drift
+    //     silently across fault-injected rollbacks and partial failures.
+    //
+    // So this write keeps the part that is a per-file fact (when did we last
+    // touch this repository, and is it still only partially indexed) and
+    // leaves files_indexed to the scans that actually count. Inserting no
+    // value means a fresh row starts at the column DEFAULT 0 and an existing
+    // row keeps its last scanned value until the next snapshot.
     tx.exec(
-        std::string("INSERT INTO indexing_state (repo_id, last_incremental_at, status, files_indexed) ") +
-        "VALUES (?, datetime('now'), 'partial', " + kTrackedCount + ") " +
+        "INSERT INTO indexing_state (repo_id, last_incremental_at, status) "
+        "VALUES (?, datetime('now'), 'partial') "
         "ON CONFLICT(repo_id) DO UPDATE SET "
         "last_incremental_at = datetime('now'), "
-        "status = CASE WHEN indexing_state.full_index_covered IS NULL THEN 'partial' ELSE indexing_state.status END, "
-        "files_indexed = " + kTrackedCount,
-        repo_id, repo_id, repo_id
+        "status = CASE WHEN indexing_state.full_index_covered IS NULL THEN 'partial' ELSE indexing_state.status END",
+        repo_id
     );
 
     // commit() refuses when any exec() above failed, which is the guarantee
@@ -1408,10 +1570,13 @@ FullScanResult index_repository(knowledge_store::KnowledgeStore& store, const st
     // given record at most once.
     std::unordered_set<std::string> pending_dependents;
     std::unordered_set<std::string> refreshed;
+    int per_file_lookup_calls = 0;
+    int per_file_stamp_writes = 0;
     for (const std::string& path : disk.files) {
         std::string disk_hash;
         if (!needs_indexing(store, path, repo_id, &disk_hash)) {
             PERF_COUNTER("indexer.index_repository.unchanged_skipped");
+            ++per_file_lookup_calls;
             std::string verified_at = to_db_time(std::time(nullptr));
             if (store.execute(
                     "UPDATE files SET content_verified_at = ? "
@@ -1419,9 +1584,11 @@ FullScanResult index_repository(knowledge_store::KnowledgeStore& store, const st
                     verified_at, repo_id, path) != SQLITE_OK) {
                 return fail("content verification stamping failed: " + store.get_error());
             }
+            ++per_file_stamp_writes;
             scan_result.files_verified++;
             continue;
         }
+        ++per_file_lookup_calls;
 
         std::string content;
         if (!parser::detail::read_file_content(path, content)) {
@@ -1451,6 +1618,22 @@ FullScanResult index_repository(knowledge_store::KnowledgeStore& store, const st
         scan_result.dependents_invalidated += static_cast<int>(report.dependents.size());
         for (const auto& dependent : report.dependents) pending_dependents.insert(dependent);
     }
+
+    // FS-01 baseline: the per-file cost of a full scan.
+    //
+    // index_repository() touches every file in one loop, and each visit costs
+    // at minimum one indexed SELECT (the needs_indexing lookup) plus, for the
+    // files the lookup proves fresh, one UPDATE inside its own implicit
+    // transaction. Those writes are exactly what a group-transaction pass
+    // would batch, so they need their own number: a scope over the whole loop
+    // cannot separate "the walk" from "the per-file traffic", which is the
+    // difference between "prune the walk" and "batch the writes".
+    //
+    // Counted here, not re-emitted as probes: scan_result.files_verified and
+    // files_refreshed are already reported below as PERF_VALUE totals. What is
+    // new is the per-visit traffic the caller cannot see from those.
+    PERF_VALUE("indexer.index_repository.loop_iterations", per_file_lookup_calls);
+    PERF_VALUE("indexer.index_repository.stamp_writes", per_file_stamp_writes);
 
     // DEP-03 stabilization pass. The walk above visits files in directory
     // order, so a dependent can be visited BEFORE the file it includes: the

@@ -151,7 +151,7 @@ tools::call_tool("index", args)
 │           │   └── KnowledgeStore::execute(INSERT dependencies dep_type='include'|'import')
 │           ├── KnowledgeStore::execute("DELETE ... dep_type='call'")
 │           ├── per ogni SymbolDependency: INSERT dependencies dep_type='call' con target spelling, receiver, call_kind, line, arg_count, receiver_kind   [PAR-02/PAR-03]
-│           ├── KnowledgeStore::execute(UPSERT indexing_state ...)
+│           ├── KnowledgeStore::execute(UPSERT indexing_state ...)   [FS-01: senza COUNT(*) per-file]
 │           └── KnowledgeStore::execute("COMMIT")
 └── (senza file_path)
     └── indexer::index_repository(store, repo_id)

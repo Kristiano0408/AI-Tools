@@ -322,7 +322,7 @@ Overload `parse_python(file_path[, content])` come `parse_cpp` (snapshot → nes
 - `DELETE symbols WHERE file_id` + INSERT per ogni simbolo (con `content_hash_at_index`).
 - `DELETE dependencies WHERE source_path` + INSERT `include|import`; il target viene **risolto a file reale** se esiste su disco (relative `./x`, `../x` dal parent del file; altrimenti path assoluto o parent) → abilita lookup inversi e invalidazione transitiva. Se il target e' un path risolto che il database conosce come **tombstone** (`is_deleted=1`), l'edge viene **droppato** (non si crea un arco verso un path inesistente).
 - `DELETE dependencies WHERE dep_type='call'` + INSERT per ogni `SymbolDependency` con `source_symbol=caller`, `target_symbol=callee` (coda bare), call-site spelling/receiver/kind e, da PAR-03, `call_line`, `arg_count`, `receiver_kind`. La risoluzione resta query-time; colonne nuove NULL non sono backfillate.
-- UPSERT `indexing_state` (`last_incremental_at`, status `partial` se non c'e' uno snapshot di copertura, altrimenti preservato; `files_indexed` = conteggio riga live).
+- UPSERT `indexing_state` (`last_incremental_at`, status `partial` se non c'e' uno snapshot di copertura, altrimenti preservato). **FS-01**: `files_indexed` **non** viene piu' riscritto per-file — la `COUNT(*)` per-file era O(N²) e rappresentava l'80 % del SQL di una scansione completa (6700 ms su 8352 ms). La colonna resta aggiornata solo dalla scansione completa che certifica la copertura; i lettori che vogliono un numero vivo lo contano (vedi `read_repo_index` in `resources.cpp`).
 Ritorna `UpdateReport{ indexed, changed, propagated, truncated, dependents, content_hash, error }`.
 
 ### `UpdateReport index_file(store, file_path, repo_id)` *(wrapper, IDX-03, DEP-03)*

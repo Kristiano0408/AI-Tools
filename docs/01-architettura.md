@@ -164,7 +164,7 @@ index tool (repo_id o path)
   │              BEGIN
   │                reap_dependent() per ogni dipendente (simboli/summary/stale)
   │                files upsert · symbols replace · include edges replace
-  │                call edges replace · indexing_state update
+  │                call edges replace · indexing_state stamp   [FS-01: no COUNT(*) per-file]
   │              COMMIT  (rollback se una qualunque scrittura fallisce)
   │     passata di stabilizzazione bounded: re-indicizza i dipendenti
   │        marcati stale dalla propagazione (max kMaxStabilizationPasses=4)
@@ -173,6 +173,8 @@ index tool (repo_id o path)
 ```
 
 Misura reale su questo repository: full index ≈ 2.0 s, re-index incrementale con tutto fresco ≈ 0.2 s.
+
+> **FS-01 (2026-12-05)**: il full index era dominato da una `COUNT(*)` per-file sull'intera tabella `files` (O(N²), 80 % del SQL). Dopo la rimozione, il cold scan su un fixture da 5000 file è passato da 7565 ms a **1173 ms** (6,4 ×) e lo scaling è tornato lineare (210 µs/file costante su 1k/2k/4k file). Vedi `notes/FS-01-baseline.md` e `notes/TODO.md` §3.
 
 ## 5. Dipendenze esterne
 

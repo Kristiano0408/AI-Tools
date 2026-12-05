@@ -124,6 +124,63 @@ int run_store_tests() {
     setenv("HOME", tmp.c_str(), 1);
     setenv("AI_TOOLS_DATA_DIR", (tmp / ".ai-tools").c_str(), 1);
 
+    // ---- FS-01: files_indexed stays truthful after the per-file COUNT is gone ----
+    // index_snapshot() used to recompute COUNT(*) over the whole files table
+    // once per indexed file to keep indexing_state.files_indexed current. That
+    // was 80% of a full scan's SQL time and made it quadratic in the repository
+    // size. Per-file writes no longer maintain the column: a completed scan
+    // records the count it certified, and readers that need a live number count.
+    // These checks pin the contract that makes that safe.
+    //
+    // This block runs AFTER the HOME/AI_TOOLS_DATA_DIR isolation above, because
+    // get_or_create_repository() derives repo_id from the path and reuses an
+    // existing database: sharing the real data directory made this test read a
+    // stale index instead of the one it just created.
+    std::cout << "[files_indexed stays truthful (FS-01)]\n";
+    {
+        std::string repo_root = (tmp / "indexed-count").string();
+        fs::create_directories(repo_root + "/pkg");
+        repository::RepoInfo repo = repository::get_or_create_repository(repo_root);
+        knowledge_store::KnowledgeStore store;
+        check(store.open(repo.db_path), "FS-01 store opens");
+
+        auto live_rows = [&](int expected) {
+            auto rows = store.query(
+                "SELECT COUNT(*) FROM files WHERE repo_id = ? AND is_deleted = 0", repo.repo_id);
+            return !rows.empty() && !rows[0].empty() && std::stoi(rows[0][0]) == expected;
+        };
+
+        for (int i = 0; i < 4; ++i)
+            write_file(repo_root + "/pkg/f" + std::to_string(i) + ".cpp",
+                       "int f" + std::to_string(i) + "() { return " + std::to_string(i) + "; }\n");
+        auto first = indexer::index_repository(store, repo.repo_id);
+        check(first.ok && first.files_refreshed == 4, "FS-01 scan indexes four files");
+        check(live_rows(4), "FS-01 four live rows after the first scan");
+        check(indexer::repo_coverage(store, repo.repo_id, -1).files_indexed == 4,
+              "FS-01 coverage reports four tracked files");
+
+        // Remove two, add one, rescan: the count must follow the disk rather
+        // than trusting any per-file bookkeeping.
+        fs::remove(repo_root + "/pkg/f1.cpp");
+        fs::remove(repo_root + "/pkg/f3.cpp");
+        write_file(repo_root + "/pkg/g0.cpp", "int g0() { return 0; }\n");
+        auto second = indexer::index_repository(store, repo.repo_id);
+        check(second.ok, "FS-01 rescan after deletions succeeds");
+        check(live_rows(3), "FS-01 three live rows: tombstones do not count");
+        check(indexer::repo_coverage(store, repo.repo_id, -1).files_indexed == 3,
+              "FS-01 coverage counts live rows only");
+
+        // The stored column is only refreshed by a scan, never by a single file
+        // write. Pin that readers stay honest across one, which is the property
+        // that let the per-file COUNT go away.
+        write_file(repo_root + "/pkg/f0.cpp", "int f0() { return 42; }\n");
+        auto single = indexer::index_file(store, repo_root + "/pkg/f0.cpp", repo.repo_id);
+        check(single.indexed, "FS-01 single-file write still indexes");
+        check(live_rows(3), "FS-01 a single-file write adds no live row");
+        check(indexer::repo_coverage(store, repo.repo_id, -1).files_indexed == 3,
+              "FS-01 coverage stays truthful across a single-file write");
+    }
+
     // ---- content_hasher ----
     std::cout << "[content_hasher]\n";
     std::string f1 = (tmp / "a.txt").string();

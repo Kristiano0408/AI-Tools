@@ -10,6 +10,7 @@ int run_db_transaction_tests();
 int run_symbol_summary_tests();
 int run_repo_summary_tests();
 int run_call_graph_quality_tests();
+int run_scan_bench_tests();
 
 int main() {
     int total = 0;
@@ -34,7 +35,8 @@ int main() {
 
     std::cout << "\n=== Call graph quality (PAR-02/PAR-03) ===\n";
     total += run_call_graph_quality_tests();
-
+    std::cout << "=== Scan baselines (FS-01, measure only) ===\n";
+    total += run_scan_bench_tests();
     std::cout << "\n=== Tools / server tests ===\n";
     total += run_tools_tests();
 

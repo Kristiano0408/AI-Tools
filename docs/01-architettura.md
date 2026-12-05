@@ -49,11 +49,13 @@ Ogni messaggio passa a `handle_request()`, che fa il dispatch dei metodi MCP:
 
 | Metodo | Risposta |
 |---|---|
-| `initialize` | `protocolVersion`, `capabilities.tools`, `serverInfo` |
+| `initialize` | `protocolVersion`, `capabilities` (tools, resources, prompts), `serverInfo` |
 | `notifications/initialized` | nessuna risposta (notifica) |
 | `ping` | risultato vuoto |
 | `tools/list` | array dei 12 tool con schema JSON |
 | `tools/call` | invoca `tools::call_tool` e incapsula il risultato in `result` |
+| `resources/list` / `resources/templates/list` / `resources/read` | contesto del repository come risorse MCP (vedi `src/server/resources.cpp`) |
+| `prompts/list` / `prompts/get` | template di workflow pronti per l'agente (vedi `src/server/prompts.cpp`) |
 | metodo sconosciuto | errore `-32601` |
 | JSON malformato | errore `-32600` |
 

@@ -34,7 +34,8 @@ src/
 ├── server/
 │   ├── server.cpp/.h             ← trasporto JSON-RPC (stdio), dispatch metodi
 │   ├── tools.cpp/.h              ← router dei 12 tool, validazione, boundary check
-│   └── resources.cpp/.h          ← interfaccia MCP Resources: list/read/templates
+│   ├── resources.cpp/.h          ← interfaccia MCP Resources: list/read/templates
+│   └── prompts.cpp/.h            ← interfaccia MCP Prompts: list/get, template workflow
 ├── engine/
 │   ├── repository.cpp/.h         ← identità repository + registry globale
 │   ├── knowledge_store.cpp/.h    ← wrapper SQLite (schema, prepared statements)
@@ -59,7 +60,7 @@ tests/
 ├── test_parsers.cpp              ← parser + indexer end-to-end
 ├── test_store.cpp                ← store / hasher / cache / repository
 ├── test_symbol_summaries.cpp     ← riassunti per simbolo (SUM-01)
-└── test_tools.cpp                ← tool layer + resources layer + server JSON-RPC
+└── test_tools.cpp                ← tool layer + resources layer + prompts layer + server JSON-RPC
 
 third_party/
 ├── tree-sitter/                  ← runtime tree-sitter (libreria statica prebuilt)

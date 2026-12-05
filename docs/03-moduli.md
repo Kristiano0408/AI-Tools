@@ -31,6 +31,7 @@ Processa **un** messaggio JSON-RPC e ritorna la risposta serializzata (o stringa
    - `"tools/call"` → richiede `params.name`; passa `params.arguments` (default `{}`) a `tools::call_tool`; il ritorno del tool (già in forma MCP `{content,isError}`) diventa `result`. Il server aggiunge `structuredContent` (payload JSON completo) e, per non duplicare i byte, sposta i campi bulk (`content`) solo in `structuredContent`, lasciando nel text block i metadati con un marcatore `<field>_omitted`.
    - `"resources/list"` / `"resources/templates/list"` / `"resources/read"` → delegates to `resources::list/templates_list/read` (see the Resources layer below); `resource_error` becomes a JSON-RPC error (`-32602` params, `-32002` not found, `-32603` internal). In `resources/read` the error `data` carries the requested `uri`.
    - `"resources/subscribe"` → `make_error(-32002, "Resource subscriptions are not supported")` (per spec: a non-subscribable resource surfaces as not found).
+   - `"prompts/list"` / `"prompts/get"` → delegates to `prompts::list/get` (see the Prompts layer below); `prompt_error` becomes a JSON-RPC error (`-32602` params, `-32002` unknown prompt). In `prompts/get` the error `data` carries the requested `name`.
    - otherwise → `make_error(-32601, "Method not found: ...")`.
 - Nota: ogni eccezione interna diventa `-32600`; il server non propaga mai eccezioni al loop (`resource_error` viene catturato prima del fallback generico).
 
@@ -77,6 +78,31 @@ Sei URI template statici: `repo://{repo_id}/file/{path}`, `repo://{repo_id}/summ
 
 ### Helper anonimi
 - `skipped_dir`, `encode_uri_path`/`decode_uri_path`, `parse_uri`, `iso8601`, `registered_ids`, `resolve`, `owner_of`, `guarded_abs`, `to_rel`, `mime_for`, `make_resource`, `enumerate_repo`, `enumerate_registry`, `page`, `read_repo_file`, `read_repo_summary`, `read_repo_index`, `read_registry_index`.
+
+---
+
+## Layer server prompts — namespace `prompts`
+
+`src/server/prompts.h` + `src/server/prompts.cpp` implementano l'interfaccia MCP **Prompts**: template di workflow pronti che guidano l'agente a basarsi sulla conoscenza indicizzata (index overview, dependency graph, call graph) invece di improvvisare. La capability `prompts: {"listChanged": false}` è dichiarata nella risposta `initialize`.
+
+### `struct prompt_error : std::runtime_error` — `code`
+Fallimento del layer prompts con codice JSON-RPC già conforme alla spec: `-32602` (parametri), `-32002` (prompt sconosciuto). `server.cpp` lo traduce in risposta di errore; in `prompts/get` il campo `data` riporta il `name` richiesto.
+
+### `json list(const json& params)` → `{prompts:[...], nextCursor?}`
+Elenca i tre template con `name`, `title`, `description` e `arguments[]` tipizzati (`name`, `description`, `required`). Paginazione cursor-based identica a `resources/list` (`cursor`, `limit` default 50, cap 100).
+
+### `json get(const json& params)` → `{description, messages:[...]}`
+1. `name` obbligatorio (stringa) → altrimenti `-32602`; prompt sconosciuto → `-32002`.
+2. Validazione del contratto argomenti: nome sconosciuto → `-32602` (un typo non viene mai ignorato in silenzio), valore non-stringa → `-32602`, argomento obbligatorio mancante → `-32602`.
+3. Render del template in un array di messaggi MCP (`role: "user"` + content block `text`).
+
+### Template
+- `explain-architecture` (opz. `repo_id`): purpose, mappa moduli dall'inventario indicizzato, flussi di dipendenze, astrazioni chiave, entry point; ogni claim deve citare un file reale.
+- `impact-analysis` (obbl. `target`, opz. `repo_id`): localizzazione del target, dependents (`dependency_graph` direction=in + caller del call graph), blast radius transittivo, classificazione del rischio, piano di verifica.
+- `refactor-symbol` (obbl. `symbol`, opz. `intent`, `repo_id`): contratto corrente, lista completa dei caller dall'indice, piano di edit ordinato (albero compilabile a ogni passo), verifiche di coerenza.
+
+### Helper anonimi
+- `resolve_repo` (repo_id esplicito → workspace roots → unico repo registrato), `repo_context_block` (blocco di contesto condiviso: identità del repo + istruzioni operative grounded, o istruzione di risolvere il target quando nessun repo risolvibile), `render_explain_architecture`, `render_impact_analysis`, `render_refactor_symbol`, `templates`, `find_template`, `page`.
 
 ---
 

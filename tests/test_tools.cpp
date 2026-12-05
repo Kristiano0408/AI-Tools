@@ -4,6 +4,7 @@
 
 #include "server/tools.h"
 #include "server/tools_internal.h"
+#include "server/prompts.h"
 #include "server/resources.h"
 #include "server/server.h"
 #include "server/workspace_roots.h"
@@ -354,6 +355,67 @@ int main() {
         // invalid edit range rejected
         unwrap(tools::call_tool("edit", {{"repo_id", repo.repo_id}, {"file_path", "main.cpp"}, {"start_line", 3}, {"end_line", 1}, {"new_content", "x"}}), err);
         check(err, "invalid edit range rejected");
+
+        // Out-of-range line ranges are rejected with explicit errors, never
+        // silently clamped (README: "Invalid line ranges are rejected").
+        std::string before_out_of_range;
+        {
+            std::ifstream f(repo_root + "/main.cpp");
+            before_out_of_range.assign((std::istreambuf_iterator<char>(f)),
+                                       std::istreambuf_iterator<char>());
+        }
+        // Mirror file_utils::read_lines: the writer always emits a trailing
+        // newline, so a buffer ending in '\n' has exactly (newlines) lines.
+        int line_count = 1;
+        for (char c : before_out_of_range) line_count += (c == '\n');
+        if (!before_out_of_range.empty() && before_out_of_range.back() == '\n') --line_count;
+        if (line_count < 1) line_count = 1;
+
+        bool range_err = false;
+        json r_over = unwrap(tools::call_tool("edit", {{"repo_id", repo.repo_id}, {"file_path", "main.cpp"},
+            {"start_line", 2}, {"end_line", line_count + 1}, {"new_content", "x"}}), range_err);
+        check(range_err && r_over.is_string() &&
+                  r_over.get<std::string>().find("end_line beyond end of file") != std::string::npos,
+              "end_line beyond EOF is rejected, not clamped");
+
+        json r_start = unwrap(tools::call_tool("edit", {{"repo_id", repo.repo_id}, {"file_path", "main.cpp"},
+            {"start_line", line_count + 2}, {"end_line", line_count + 2}, {"new_content", "x"}}), range_err);
+        check(range_err && r_start.is_string() &&
+                  r_start.get<std::string>().find("start_line beyond end of file") != std::string::npos,
+              "start_line beyond EOF is rejected");
+
+        json r_neg = unwrap(tools::call_tool("edit", {{"repo_id", repo.repo_id}, {"file_path", "main.cpp"},
+            {"start_line", 0}, {"end_line", 2}, {"new_content", "x"}}), range_err);
+        check(range_err && r_neg.is_string() &&
+                  r_neg.get<std::string>().find("start_line must be >= 1") != std::string::npos,
+              "start_line < 1 is rejected");
+
+        // The old implicit append (start_line == last_line + 1, previously saved
+        // by the silent clamp) is now an ordinary out-of-range rejection.
+        json r_append = unwrap(tools::call_tool("edit", {{"repo_id", repo.repo_id}, {"file_path", "main.cpp"},
+            {"start_line", line_count + 1}, {"end_line", line_count + 1}, {"new_content", "append"}}), range_err);
+        check(range_err, "implicit append past the last line is rejected (no silent clamp)");
+
+        // The file is untouched by every rejected call above.
+        std::string after_out_of_range;
+        {
+            std::ifstream f(repo_root + "/main.cpp");
+            after_out_of_range.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        }
+        check(before_out_of_range == after_out_of_range,
+              "rejected edits leave the file unchanged");
+
+        // Boundary that must KEEP working: end_line == line_count (last line).
+        // Content keeps the file valid C++ — the call-graph fixture below parses
+        // main.cpp and must still see a complete translation unit.
+        json r_edge = unwrap(tools::call_tool("edit", {{"repo_id", repo.repo_id}, {"file_path", "main.cpp"},
+            {"start_line", line_count}, {"end_line", line_count},
+            {"new_content", "}"}}), range_err);
+        check(!range_err, "end_line == last line still accepted");
+        std::ifstream f_last(repo_root + "/main.cpp");
+        std::string all_last((std::istreambuf_iterator<char>(f_last)), std::istreambuf_iterator<char>());
+        check(!all_last.empty() && all_last.back() == '\n',
+              "last-line edit rewrites the trailing line");
     }
 
     // ---- T-02 (DEP-01/DEP-02): editing a header through the edit tool
@@ -1740,6 +1802,103 @@ int standalone_extra() { return 4; }
         check(file_template, "file resource template advertised");
     }
 
+    // ---- MCP Prompts interface ----
+    std::cout << "\n[prompts]\n";
+    {
+        // prompts/list: the three ready-made templates with declared arguments
+        json pl = prompts::list(json::object());
+        check(pl["prompts"].is_array() && pl["prompts"].size() == 3, "prompts/list returns the templates");
+        bool has_arch = false, has_impact = false, has_refactor = false, shape_ok = true;
+        for (const auto& p : pl["prompts"]) {
+            std::string name = p.value("name", "");
+            if (name == "explain-architecture") has_arch = true;
+            if (name == "impact-analysis") has_impact = true;
+            if (name == "refactor-symbol") has_refactor = true;
+            if (!p.contains("description") || !p.contains("arguments") || !p["arguments"].is_array())
+                shape_ok = false;
+            for (const auto& a : p["arguments"])
+                if (!a.contains("name") || !a.contains("required")) shape_ok = false;
+        }
+        check(has_arch && has_impact && has_refactor, "all three prompt templates are listed");
+        check(shape_ok, "every prompt entry carries description and typed arguments");
+
+        // prompts/get: explain-architecture renders grounded messages
+        json ga = prompts::get({{"name", "explain-architecture"}, {"arguments", {{"repo_id", repo.repo_id}}}});
+        check(ga["messages"].is_array() && !ga["messages"].empty(), "prompts/get returns messages");
+        check(ga["messages"][0]["role"] == "user", "message carries a role");
+        std::string arch_text = ga["messages"][0]["content"][0]["text"].get<std::string>();
+        check(arch_text.find(repo.repo_id) != std::string::npos, "rendered prompt embeds the repo_id");
+        check(arch_text.find("dependency") != std::string::npos, "architecture prompt references the dependency graph");
+        check(ga.contains("description"), "prompts/get echoes the description");
+
+        // prompts/get: impact-analysis requires `target`
+        json gi = prompts::get({{"name", "impact-analysis"},
+                                {"arguments", {{"target", "greeter.h"}, {"repo_id", repo.repo_id}}}});
+        std::string impact_text = gi["messages"][0]["content"][0]["text"].get<std::string>();
+        check(impact_text.find("greeter.h") != std::string::npos, "impact prompt embeds the target");
+        check(impact_text.find("direction=in") != std::string::npos, "impact prompt guides dependents lookup");
+
+        // prompts/get: refactor-symbol with optional intent
+        json gr = prompts::get({{"name", "refactor-symbol"},
+                                {"arguments", {{"symbol", "greet"}, {"intent", "add a timeout"},
+                                               {"repo_id", repo.repo_id}}}});
+        std::string refactor_text = gr["messages"][0]["content"][0]["text"].get<std::string>();
+        check(refactor_text.find("greet") != std::string::npos, "refactor prompt embeds the symbol");
+        check(refactor_text.find("add a timeout") != std::string::npos, "refactor prompt embeds the intent");
+
+        // missing required argument -> -32602
+        try {
+            prompts::get({{"name", "impact-analysis"}});
+            check(false, "missing required argument should raise");
+        } catch (const prompts::prompt_error& e) {
+            check(e.code == -32602, "missing required argument -> -32602");
+        }
+
+        // unknown argument -> -32602 (a typo must not silently drop it)
+        try {
+            prompts::get({{"name", "refactor-symbol"},
+                          {"arguments", {{"symbol", "greet"}, {"symbole", "greet"}}}});
+            check(false, "unknown argument should raise");
+        } catch (const prompts::prompt_error& e) {
+            check(e.code == -32602, "unknown argument -> -32602");
+        }
+
+        // non-string argument value -> -32602
+        try {
+            prompts::get({{"name", "impact-analysis"}, {"arguments", {{"target", 42}}}});
+            check(false, "non-string argument should raise");
+        } catch (const prompts::prompt_error& e) {
+            check(e.code == -32602, "non-string argument value -> -32602");
+        }
+
+        // unknown prompt -> -32002
+        try {
+            prompts::get({{"name", "does-not-exist"}});
+            check(false, "unknown prompt should raise");
+        } catch (const prompts::prompt_error& e) {
+            check(e.code == -32002, "unknown prompt -> -32002");
+        }
+
+        // missing name -> -32602
+        try {
+            prompts::get(json::object());
+            check(false, "missing name should raise");
+        } catch (const prompts::prompt_error& e) {
+            check(e.code == -32602, "missing name -> -32602");
+        }
+
+        // pagination: cursor/limit
+        json p1 = prompts::list({{"limit", 2}});
+        check(p1["prompts"].size() == 2, "limit caps prompts/list page");
+        check(p1.contains("nextCursor"), "nextCursor returned when truncated");
+        json p2 = prompts::list({{"limit", 2}, {"cursor", p1["nextCursor"]}});
+        bool no_overlap = true;
+        for (const auto& a : p1["prompts"])
+            for (const auto& b : p2["prompts"])
+                if (a["name"] == b["name"]) no_overlap = false;
+        check(no_overlap && !p2["prompts"].empty(), "cursor paginates without overlap");
+    }
+
     // ---- MCP workspace roots (roots/list state + roots-aware resolution) ----
     std::cout << "\n[workspace roots]\n";
     {
@@ -1822,6 +1981,7 @@ int standalone_extra() { return 4; }
         check(init_resp["result"].contains("protocolVersion"), "initialize returns protocolVersion");
         check(init_resp["result"]["capabilities"].contains("tools"), "capabilities advertise tools");
         check(init_resp["result"]["capabilities"].contains("resources"), "capabilities advertise resources");
+        check(init_resp["result"]["capabilities"].contains("prompts"), "capabilities advertise prompts");
         check(init_resp["id"] == 1, "response echoes request id");
 
         // MCP Roots handshake: a client advertising roots causes the server
@@ -1920,6 +2080,30 @@ int standalone_extra() { return 4; }
                      {"params", {{"uri", "repo://" + repo.repo_id + "/index"}}}};
         json rsub_resp = json::parse(server::handle_request(rsub.dump()));
         check(rsub_resp["error"]["code"] == -32002, "resources/subscribe -> -32002 (not supported)");
+
+        // prompts wired through the JSON-RPC dispatcher
+        json plist = {{"jsonrpc", "2.0"}, {"id", 12}, {"method", "prompts/list"}};
+        json plist_resp = json::parse(server::handle_request(plist.dump()));
+        check(plist_resp["result"]["prompts"].is_array() && plist_resp["result"]["prompts"].size() == 3,
+              "prompts/list dispatched over JSON-RPC");
+
+        json pget = {{"jsonrpc", "2.0"}, {"id", 13}, {"method", "prompts/get"},
+                     {"params", {{"name", "explain-architecture"},
+                                 {"arguments", {{"repo_id", repo.repo_id}}}}}};
+        json pget_resp = json::parse(server::handle_request(pget.dump()));
+        check(pget_resp["result"]["messages"].is_array() && !pget_resp["result"]["messages"].empty(),
+              "prompts/get dispatched over JSON-RPC");
+
+        json punknown = {{"jsonrpc", "2.0"}, {"id", 14}, {"method", "prompts/get"},
+                         {"params", {{"name", "nope"}}}};
+        json punknown_resp = json::parse(server::handle_request(punknown.dump()));
+        check(punknown_resp["error"]["code"] == -32002, "prompts/get unknown prompt -> -32002");
+        check(punknown_resp["error"]["data"]["name"] == "nope", "error data carries the prompt name");
+
+        json pparams = {{"jsonrpc", "2.0"}, {"id", 15}, {"method", "prompts/get"},
+                        {"params", {{"name", 42}}}};
+        json pparams_resp = json::parse(server::handle_request(pparams.dump()));
+        check(pparams_resp["error"]["code"] == -32602, "prompts/get invalid params -> -32602");
 
         std::string notif = server::handle_request(R"({"jsonrpc":"2.0","method":"notifications/initialized"})");
         check(notif.empty(), "notifications produce no response");

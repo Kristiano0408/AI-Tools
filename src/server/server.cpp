@@ -1,4 +1,5 @@
 #include "server/server.h"
+#include "server/prompts.h"
 #include "server/resources.h"
 #include "server/tools.h"
 #include "server/workspace_roots.h"
@@ -124,7 +125,8 @@ std::string handle_request(const std::string& request) {
             json result = json::parse(R"json({
                 "capabilities": {
                     "tools": {"listChanged": false},
-                    "resources": {}
+                    "resources": {},
+                    "prompts": {"listChanged": false}
                 },
                 "serverInfo": {
                     "name": "ai-tools",
@@ -243,6 +245,28 @@ std::string handle_request(const std::string& request) {
             json err = make_error(-32002, "Resource subscriptions are not supported", id);
             err["error"]["data"] = data;
             return err.dump();
+        }
+
+        // ---- MCP Prompts interface ----
+        // Ready-made prompt templates (architecture explanation, impact
+        // analysis, symbol refactoring) the client can offer as slash
+        // commands, grounded in the indexed repository knowledge.
+        if (method == "prompts/list" || method == "prompts/get") {
+            json params = (req.contains("params") && req["params"].is_object()) ? req["params"] : json::object();
+            try {
+                json result;
+                if (method == "prompts/list") {
+                    result = prompts::list(params);
+                } else {
+                    result = prompts::get(params);
+                }
+                return make_result(result, id).dump();
+            } catch (const prompts::prompt_error& e) {
+                json err = make_error(e.code, e.what(), id);
+                if (method == "prompts/get" && params.contains("name") && params["name"].is_string())
+                    err["error"]["data"] = {{"name", params["name"]}};
+                return err.dump();
+            }
         }
 
         return make_error(-32601, "Method not found: " + method, id).dump();

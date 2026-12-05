@@ -602,8 +602,14 @@ std::string handle_edit(const ToolContext& ctx) {
 
     auto lines = file_utils::read_lines(file_path, 1, -1);
     if (lines.empty() && !path_utils::file_exists(file_path)) return tool_error("File not found: " + file_path);
-    if (start_line > static_cast<int>(lines.size()) + 1) return tool_error("start_line beyond end of file");
-    if (end_line > static_cast<int>(lines.size())) end_line = static_cast<int>(lines.size());
+    if (start_line > static_cast<int>(lines.size())) return tool_error("start_line beyond end of file");
+    // Out-of-range ranges are rejected, never silently clamped (README: "Invalid line
+    // ranges are rejected"). This also retires the old implicit append (start_line ==
+    // last_line + 1 relied on the clamp): an append must now target the last real
+    // line explicitly, e.g. replace the trailing line with itself + new content.
+    if (end_line > static_cast<int>(lines.size()))
+        return tool_error("end_line beyond end of file (file has " +
+                          std::to_string(lines.size()) + " lines)");
 
     // Splice: keep [1, start_line), insert new content, keep (end_line, ...]
     std::vector<std::string> replacement;

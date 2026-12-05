@@ -7,7 +7,7 @@
 
 ## Architecture Overview
 
-AI-Tools is a production-quality Model Context Protocol (MCP) server that provides an AI coding agent with **persistent, structured knowledge** of a code repository. It exposes **both the MCP `tools` and `resources` interfaces**: the tools do the work, the resources let clients attach repository context (indexed files, semantic summaries, repository overviews) to the model **without spending tool calls**. It is not a collection of stateless filesystem utilities — it is an **internal repository knowledge engine** that owns, maintains, and reuses repository intelligence across tool calls and server restarts.
+AI-Tools is a production-quality Model Context Protocol (MCP) server that provides an AI coding agent with **persistent, structured knowledge** of a code repository. It exposes the MCP **`tools`, `resources`, and `prompts` interfaces**: the tools do the work, the resources let clients attach repository context (indexed files, semantic summaries, repository overviews) to the model **without spending tool calls**, and the prompts ship ready-made, grounded workflows (architecture explanation, impact analysis, symbol refactoring) the client can offer as reusable commands. It is not a collection of stateless filesystem utilities — it is an **internal repository knowledge engine** that owns, maintains, and reuses repository intelligence across tool calls and server restarts.
 
 ---
 
@@ -260,6 +260,20 @@ URI scheme (`repo://` custom scheme; `file://` accepted only for paths inside a 
 | `repo://registry/index` | Registry-level index: all registered repositories (id, name, root path, db path). |
 
 `resources/list` params: `repo_id` / `path` (omit both to list across **all** registered repositories), `cursor` (offset pagination), `limit` (page size, default 200). Results are `text/plain` and `application/json` text resources; `resources/subscribe` is not supported (returns `-32002` per spec). Standard MCP error codes: `-32602` invalid params, `-32002` resource not found, `-32603` internal error.
+
+### MCP Prompts
+
+The server also implements the MCP **Prompts** interface (`src/server/prompts.cpp`): `prompts/list` and `prompts/get`. Prompts are ready-made workflow templates that **ground the agent in the indexed knowledge before it acts** — instead of improvising a method for recurring tasks, the client injects a prompt whose text instructs the agent to pull facts from the index overview, dependency graph, and call graph. The `initialize` response advertises the `prompts` capability (`{"listChanged": false}`).
+
+| Prompt | Required arguments | Optional | What it drives |
+|---|---|---|---|
+| `explain-architecture` | — | `repo_id` | Structured overview: purpose, module map from the indexed inventory, dependency flow, key abstractions, entry points — every claim must cite a real file. |
+| `impact-analysis` | `target` (file path or symbol) | `repo_id` | Blast radius of a change: dependents via `dependency_graph` (direction=in) and call-graph callers, transitive reach, risk classification, verification plan. |
+| `refactor-symbol` | `symbol` | `intent`, `repo_id` | Coherent interface change: current contract, full caller list from the index, ordered edit plan that keeps the tree buildable, consistency checks. |
+
+`prompts/get` validates the argument contract before rendering: missing name, unknown argument, non-string value, or missing required argument → `-32602`; unknown prompt → `-32002` (error `data` carries the prompt `name`). The result is `{description, messages:[{role, content:[{type:"text", text}]}]}` — messages the client injects straight into the conversation. Repository resolution mirrors the resources layer: explicit `repo_id` → client-declared workspace roots → the single registered repository; when none resolves, the rendered prompt instructs the agent to resolve the target first instead of guessing.
+
+> **Client note**: VS Code Copilot currently exposes MCP tools and resources but has no UI for MCP prompts (they are not shown as slash commands). The prompts still work there — ask the agent to use them (it can call `prompts/get`) — or mirror them as `.prompt.md` files in `.github/prompts/` for native slash commands. Claude Desktop and other clients that implement the prompts UI surface them automatically.
 
 ### `file_tree(path, repo_id?, max_depth?)`
 Returns the directory structure as a nested JSON tree. Skips `.git`, `build`, `node_modules`, `__pycache__`. Configurable depth limit.

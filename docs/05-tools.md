@@ -375,3 +375,21 @@ printf '%s\n' \
  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"index","arguments":{"path":"'$PWD'"}}}' \
  | ./build/ai-tools
 ```
+
+---
+
+## Oltre i tool: Resources e Prompts
+
+Il server espone anche le interfacce MCP **Resources** e **Prompts** (non sono tool, non passano da `tools/call`):
+
+- **Resources** (`resources/list`, `resources/templates/list`, `resources/read`): il contesto del repository — file, riassunti semantici, overview dell'indice — è leggibile come risorsa `repo://<repo_id>/...` senza consumare chiamate di tool. Specifiche complete in [03-moduli.md](03-moduli.md) (layer `resources`) e nel README (sezione *MCP Resources*).
+- **Prompts** (`prompts/list`, `prompts/get`): template di workflow pronti (`explain-architecture`, `impact-analysis`, `refactor-symbol`) che il client inietta nella conversazione; ogni template istruisce l'agente a usare gli strumenti indicizzati (index overview, `dependency_graph`, call graph) prima di rispondere. Specifiche in [03-moduli.md](03-moduli.md) (layer `prompts`) e nel README (sezione *MCP Prompts*).
+
+```bash
+# Smoke-test prompts
+printf '%s\n' \
+ '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
+ '{"jsonrpc":"2.0","id":2,"method":"prompts/list"}' \
+ '{"jsonrpc":"2.0","id":3,"method":"prompts/get","params":{"name":"impact-analysis","arguments":{"target":"src/engine/indexer.cpp"}}}' \
+ | ./build/ai-tools
+```

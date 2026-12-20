@@ -2,6 +2,7 @@
 
 #include "engine/content_hasher.h"
 #include "engine/parser.h"
+#include "engine/text_search.h"
 #include "utils/file_utils.h"
 #include "utils/path_utils.h"
 #include "utils/perf_metrics.h"
@@ -131,17 +132,34 @@ std::vector<SymbolRegion> find_symbol_regions(knowledge_store::KnowledgeStore& s
 // unfiltered path) keep working unchanged.
 std::vector<std::string> search_symbols(knowledge_store::KnowledgeStore& store, const std::string& repo_id,
                                         const std::string& name, const std::string& symbol_type,
-                                        const std::string& scope_dir, const std::string& file_type) {
+                                        const std::string& scope_dir, const std::string& file_type,
+                                        int limit) {
     std::vector<std::string> results;
-    auto rows = store.query(
-        std::string(
-            "SELECT s.name, s.qualified_name, s.symbol_type, f.path, s.start_line FROM symbols s "
-            "JOIN files f ON f.file_id = s.file_id "
-            "WHERE f.repo_id = ? AND f.is_deleted = 0 AND (s.name LIKE ? OR s.qualified_name LIKE ?) "
-            "AND (? = '' OR s.symbol_type = ?) AND (? = '' OR f.path LIKE ?) "
-            "AND (? = '' OR f.file_type = ?)"),
-        repo_id, "%" + name + "%", "%" + name + "%", symbol_type, symbol_type, scope_dir, scope_dir + "%",
-        file_type, file_type);
+    std::vector<std::string> params;
+    std::string sql = "SELECT s.name, s.qualified_name, s.symbol_type, f.path, s.start_line FROM ";
+    if (text_search::can_use_trigram(store, name)) {
+        sql += "symbols_fts JOIN symbols s ON s.symbol_id = symbols_fts.rowid "
+               "JOIN files f ON f.file_id = s.file_id WHERE symbols_fts MATCH ? AND ";
+        params.push_back(text_search::literal_trigram_query(name));
+    } else {
+        sql += "symbols s JOIN files f ON f.file_id = s.file_id WHERE ";
+    }
+    sql += "f.repo_id = ? AND f.is_deleted = 0 AND ";
+    params.push_back(repo_id);
+    if (!text_search::can_use_trigram(store, name)) {
+        sql += "(s.name LIKE ? OR s.qualified_name LIKE ?) AND ";
+        params.push_back("%" + name + "%");
+        params.push_back("%" + name + "%");
+    }
+    sql += "(? = '' OR s.symbol_type = ?) AND (? = '' OR f.path LIKE ?) "
+           "AND (? = '' OR f.file_type = ?)";
+    params.insert(params.end(), {symbol_type, symbol_type, scope_dir, scope_dir + "%",
+                                 file_type, file_type});
+    // Phase 3.2: LIMIT push-down. The cap goes into the SQL text, not the bind
+    // list, because knowledge_store binds every parameter as text and SQLite
+    // accepts a numeric literal in LIMIT. `limit <= 0` disables the cap.
+    if (limit > 0) sql += " LIMIT " + std::to_string(limit);
+    auto rows = store.query(sql, params);
     if (store.last_query_failed()) return results; // DB-01: a failed read is not 'no matches'
     for (const auto& row : rows) {
         // MCP-04 groundwork: when a symbol has a qualified identity different
@@ -207,10 +225,25 @@ std::vector<SymbolRegion> query_symbol_details(knowledge_store::KnowledgeStore& 
     // drops the weaker tiers when a stronger one matched (the tier order is the
     // documented contract, and SQL cannot express "exact beats substring" over
     // two columns).
-    std::vector<std::string> params = {repo_id, query, query, "%" + query + "%", "%" + query + "%"};
-    std::string sql = std::string(kRegionColumns) +
-        "WHERE f.repo_id = ? AND f.is_deleted = 0 AND "
-        "(s.qualified_name = ? OR s.name = ? OR s.qualified_name LIKE ? OR s.name LIKE ?)";
+    const bool use_fts = text_search::can_use_trigram(store, query);
+    std::vector<std::string> params;
+    std::string sql;
+    if (use_fts) {
+        sql = "SELECT s.file_id, f.path, s.name, s.qualified_name, s.symbol_type, s.scope, "
+              "s.start_line, s.end_line, s.body_hash, f.content_hash, s.signature "
+              "FROM symbols_fts JOIN symbols s ON s.symbol_id = symbols_fts.rowid "
+              "JOIN files f ON f.file_id = s.file_id WHERE symbols_fts MATCH ? AND ";
+        params.push_back(text_search::literal_trigram_query(query));
+    } else {
+        sql = kRegionColumns;
+        sql += "WHERE ";
+    }
+    sql += "f.repo_id = ? AND f.is_deleted = 0";
+    params.push_back(repo_id);
+    if (!use_fts) {
+        sql += " AND (s.qualified_name = ? OR s.name = ? OR s.qualified_name LIKE ? OR s.name LIKE ?)";
+        params.insert(params.end(), {query, query, "%" + query + "%", "%" + query + "%"});
+    }
     if (!symbol_type.empty()) { sql += " AND s.symbol_type = ?"; params.push_back(symbol_type); }
     sql += " ORDER BY s.start_line, s.symbol_id";
 

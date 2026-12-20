@@ -2,6 +2,7 @@
 #include "../parser.h"
 #include "call_decl_utils.h"
 #include "declaration_collector.h"
+#include "ts_parser_cache.h"
 #include "../../utils/perf_metrics.h"
 
 #include <tree_sitter/api.h>
@@ -466,16 +467,17 @@ FileMetadata parse_cpp(const std::string& file_path, const std::string& content)
 
     const TSLanguage* language = is_c ? tree_sitter_c() : tree_sitter_cpp();
 
-    TsParser parser;
-    if (!ts_parser_set_language(parser.p, language)) {
-        return metadata; // ABI mismatch — degrade gracefully
-    }
+    // One parser per thread per language, reused across files: creating and
+    // destroying a TSParser for every file was the dominant setup cost once
+    // the per-file traffic was parallelized (worker_pool).
+    TSParser* parser = thread_parser(language);
+    if (!parser) return metadata; // ABI mismatch — degrade gracefully
 
     TsTree tree;
     {
         PERF_SCOPE("parser.ts_parse_string.cpp");
         PERF_VALUE("parser.ts_parse_string.cpp.bytes", content.size());
-        tree.t = ts_parser_parse_string(parser.p, nullptr, content.c_str(), static_cast<uint32_t>(content.size()));
+        tree.t = ts_parser_parse_string(parser, nullptr, content.c_str(), static_cast<uint32_t>(content.size()));
     }
     if (!tree.t) {
         return metadata; // parsing failure is isolated

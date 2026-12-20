@@ -74,6 +74,7 @@ int run_tools_tests() {
     fs::create_directories(tmp);
     setenv("HOME", tmp.c_str(), 1);
     setenv("AI_TOOLS_DATA_DIR", (tmp / ".ai-tools").c_str(), 1);
+    setenv("AI_TOOLS_COVERAGE_GATE_MS", "0", 1);
 
     std::string repo_root = (tmp / "sample").string();
     fs::create_directories(repo_root);

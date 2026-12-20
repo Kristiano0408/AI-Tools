@@ -46,4 +46,33 @@ bool open_repo_store(const std::string& root_path, knowledge_store::KnowledgeSto
 // Validate that a repository identity is registered
 bool repository_exists(const std::string& repo_id);
 
+// ---- connection reuse (perf) ----
+//
+// Every tool call used to open registry.db and the per-repository knowledge
+// database from scratch: two sqlite3_open calls, WAL/busy_timeout/foreign_keys
+// PRAGMAs and a schema bootstrap, per call. The cache below keeps the opened
+// connections alive for the process lifetime, so resolve_repo() and the
+// cross-repository search branches hand back an already-open store.
+//
+// The cache is keyed on the CURRENT data directory: data_dir() reads
+// AI_TOOLS_DATA_DIR, which tests re-point per scenario, so a data-directory
+// change invalidates the cache automatically instead of answering from the
+// previous directory's connections.
+//
+// The cached store is shared by ONE caller at a time (the MCP server is
+// single-threaded on stdio): the connection is never used concurrently, so
+// SQLite's thread-safety mode is not load-bearing here.
+
+// The registry connection, opened once on first use per data directory.
+knowledge_store::KnowledgeStore& registry_store();
+
+// The cached per-repository connection for this root, opened on first use.
+// Returns nullptr when the database cannot be opened.
+knowledge_store::KnowledgeStore* cached_repo_store(const std::string& root_path);
+
+// The cached per-repository connection for a registered repository id, opened
+// on first use. Returns nullptr when the id is unknown or the database could
+// not be opened.
+knowledge_store::KnowledgeStore* cached_repo_store_by_id(const std::string& repo_id);
+
 }

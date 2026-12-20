@@ -75,13 +75,16 @@ include_directories(${DEPS_INCLUDE_DIRS})
 link_directories(${DEPS_LIBRARY_DIRS})
 
 # Auto-discover source files (third_party is built via the imported targets above)
-file(GLOB SOURCES
+file(GLOB SOURCES CONFIGURE_DEPENDS
     src/main.cpp
     src/server/*.cpp
     src/engine/*.cpp
     src/engine/parser/*.cpp
     src/utils/*.cpp
 )
+
+# Threads: the worker pool (src/utils/worker_pool.cpp) runs std::thread.
+find_package(Threads REQUIRED)
 
 # Main executable
 add_executable(ai-tools ${SOURCES})
@@ -92,11 +95,12 @@ target_link_libraries(ai-tools
     tree-sitter-c
     tree-sitter-cpp
     tree-sitter-python
+    Threads::Threads
 )
 
 # Test executable
 enable_testing()
-file(GLOB TEST_SOURCES
+file(GLOB TEST_SOURCES CONFIGURE_DEPENDS
     tests/*.cpp
     src/server/*.cpp
     src/engine/*.cpp
@@ -111,6 +115,7 @@ target_link_libraries(run_tests
     tree-sitter-c
     tree-sitter-cpp
     tree-sitter-python
+    Threads::Threads
 )
 
 add_test(NAME unit_tests COMMAND run_tests)

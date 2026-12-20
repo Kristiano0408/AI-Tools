@@ -111,6 +111,9 @@ std::vector<std::string> registered_repo_ids();
 bool ensure_repo_indexed(knowledge_store::KnowledgeStore& store, const std::string& repo_id,
                          const repository::RepoInfo& repo, json& result);
 
+// Drop a cached full-fresh coverage check after any server-known index write.
+void invalidate_repo_coverage_cache(const std::string& repo_id);
+
 // Attach the current coverage of a repository index to a tool result so an
 // agent can tell a complete index from a partial or stale one.
 void report_index_coverage(knowledge_store::KnowledgeStore& store, const std::string& repo_id,
@@ -127,7 +130,7 @@ void attach_dependents_report(json& result, const indexer::UpdateReport& report,
 void paginate_array(json& arr, const json& arguments, json& result,
                     const std::string& prefix, int default_limit);
 
-std::string resolve_repo(const json& arguments, knowledge_store::KnowledgeStore& store);
+std::string resolve_repo(const json& arguments, knowledge_store::KnowledgeStore*& store);
 
 // When several registered repositories match the client-declared workspace
 // roots, resolve_repo picks one and records the alternatives here so the

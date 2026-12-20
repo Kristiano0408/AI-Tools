@@ -417,8 +417,10 @@ Mappa `source → [targets]` su tutti gli edge file-level del repo (`ankerl::uno
 
 ## `src/engine/symbol_index.cpp` — namespace `symbol_index`
 
-### `search_symbols(store, repo_id, name, symbol_type="", scope_dir="", file_type="")`
-LIKE substring su nome bare o `qualified_name`, con filtri opzionali esatti su tipo e `files.file_type` e prefisso di directory; scarta i file tombstoned. Il risultato stringa mostra il qualified name quando diverso dal nome bare.
+### `search_symbols(store, repo_id, name, symbol_type="", scope_dir="", file_type="", limit=500)`
+Usa FTS5 trigram (`symbols_fts MATCH`) quando il testo ha ≥3 codepoint e il probe trigram lo consente, altrimenti LIKE substring su nome bare o `qualified_name`; filtri opzionali esatti su tipo e `files.file_type` e prefisso di directory; scarta i file tombstoned. `limit` è push-down in SQL (`LIMIT n`, default 500; `≤0` disabilita) per evitare vettori illimitati su match ampi. Il risultato stringa mostra il qualified name quando diverso dal nome bare.
+
+> **Deviazione dal piano**: il piano chiedeva `LIMIT ? OFFSET ?` bindati; il push-down è stato realizzato come letterale SQL (`LIMIT n`) perché `knowledge_store` binda tutti i parametri come testo e SQLite accetta un numerico letterale in LIMIT. OFFSET non è stato aggiunto: la paginazione MCP (`paginate_array`) vive già nel layer tool.
 
 ### `get_symbols_by_type(store, repo_id, symbol_type)`
 Match esatto su tipo → `"name in path:line"`.
@@ -502,6 +504,28 @@ Modulo di esecuzione shell limitata che sostituisce il vecchio `std::system` inl
 
 ---
 
+## `src/utils/worker_pool.cpp` — namespace `worker_pool`
+
+Pool di thread a dimensione fissa per lo stage CPU-bound della pipeline di indicizzazione.
+
+- Contratto deliberato a costo zero: `using TaskFn = void (*)(void* ctx, int task_index)` — puntatore di funzione nudo + contesto `void*`, mai `std::function` o membro bound. Nessuna allocazione heap per task, nulla può lanciare attraverso il confine del pool.
+- `Pool(int requested_size = 0)`: dimensione da `AI_TOOLS_INDEX_WORKERS`, altrimenti `hardware_concurrency()`. Size ≤ 1 = esecuzione inline: `run()` esegue i task in ordine di indice sul chiamante (risultati identici, deterministici — è l'escape hatch su cui si basano i test di equivalenza). `parallel()` dice se i thread esistono davvero.
+- `run(task_fn, ctx, n_tasks)`: ogni task riceve il proprio indice e scrive SOLO nel proprio slot di risultato (il vettore è preallocato dal chiamante). I worker non toccano mai lo store SQLite: il pool parallelizza read/hash/parse, ogni scrittura resta sul thread chiamante. `run()` non lancia: un task che fallisce registra il fallimento nel proprio slot.
+
+## `src/engine/text_search.cpp` — namespace `text_search`
+
+Helper per la ricerca FTS5 trigram con fallback LIKE.
+
+- `literal_trigram_query(text)`: il MATCH trigram di SQLite FTS5 tratta l'input come linguaggio di query; quotare come frase (raddoppiando le virgolette interne) protegge punteggiatura e operatori mantenendo il match per substring del testo fornito dall'utente.
+- `can_use_trigram(store, text)`: true solo con ≥3 codepoint AND probe trigram del store superato (la sonda `temp._ai_tools_fts_probe` viene fatta una volta sola e memorizzata in `supports_fts_trigram_`). Query corte e build SQLite senza tokenizer restano sul percorso LIKE esistente.
+
+## `src/engine/parser/ts_parser_cache.cpp` — `parser::thread_parser`
+
+Cache thread-local dei parser tree-sitter.
+
+- Creare un `TSParser` per file era la forma di ogni parser; sulla pipeline parallela lo stesso parser viene riusato su migliaia di file, quindi l'allocazione è sollevata dal percorso per-file. Un parser per thread per linguaggio, riusato su ogni parse di quel thread.
+- `thread_parser(language)`: il parser del thread chiamante configurato per `language`, o `nullptr` quando l'ABI del linguaggio non combacia (il chiamante degrada con grazia, esattamente come un `ts_parser_set_language` fallito). Gli `TSLanguage` delle grammars statiche sono read-only e condivisibili tra thread; solo lo stato `TSParser` è thread-local.
+
 ## `src/utils/path_utils.cpp` — namespace `path_utils`
 
 ### `bool is_within_repository(repo_root, path)`
@@ -539,7 +563,9 @@ Ricorsione manuale: file raccolti; directory saltate se hidden (`.git`, `.venv`,
 
 ## `tests/` — struttura dei test
 
-- `test_main.cpp::main()` — esegue `run_parser_tests()`, `run_store_tests()`, `run_tools_tests()`; exit code = numero di asserzioni fallite.
+- `test_main.cpp::main()` — esegue `run_parser_tests()`, `run_store_tests()`, `run_tools_tests()`, `run_text_search_tests()`, `run_index_parallel_tests()`; exit code = numero di asserzioni fallite.
 - `test_parsers.cpp` — fixture temporanei; verifica extraction simboli (namespace/class/struct/enum/function, declaration vs definition, scope), include, call edges C++/Python, CUDA kernel/device, degradazione (file mancante, AST rotta, linguaggio sconosciuto), end-to-end indexer→store→query→modifica→stale→re-index.
 - `test_store.cpp` — hasher (blocco finale parziale, file grande, mancante), KnowledgeStore (params, binding integrali, query errata), repository (identità stabile, isolamento, registry), cache/indexer (transitive invalidation, stale via hash, call edges persistiti, skip `build/`, re-index incrementale "solo il file cambiato").
 - `test_tools.cpp` — ogni tool via `tools::call_tool` con unwrap del payload MCP; boundary rejection; range invalidi; execute con exit code; ricerca cross-repo; symbol callers/callees; server JSON-RPC (initialize, tools/list, tools/call, -32601, notifiche, -32600); SEC-01/SEC-02 (T-11): `termination` classificata (`exited`/`signaled`+SIGTERM/`timed_out`+SIGKILL senza orfani/`spawn_failed`+ENOENT via `set_shell_path_for_tests`), `exit_code` solo per `exited`, clamp `timeout_ms`, stdin `/dev/null`, cap output con `*_truncated`/`*_bytes_total`, kill switch `AI_TOOLS_ALLOW_EXECUTE`.
+- `test_text_search.cpp` — quoting trigram (`literal_trigram_query`), join FTS, esclusione tombstone, fallback LIKE forzato via `set_sql_fault("CREATE VIRTUAL TABLE temp._ai_tools_fts_probe", SQLITE_ERROR)`.
+- `test_index_parallel.cpp` — fixture con fogli/gerarchia di directory; indicizzazione con `AI_TOOLS_INDEX_WORKERS=1` vs `4`; confronto righe normalizzate di files/symbols/dependencies/indexing_state e di `dependents_invalidated` → equivalenza parallelo vs seriale.

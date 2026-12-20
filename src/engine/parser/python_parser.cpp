@@ -1,6 +1,7 @@
 #include "python_parser.h"
 #include "../parser.h"
 #include "call_decl_utils.h"
+#include "ts_parser_cache.h"
 #include "../../utils/perf_metrics.h"
 
 #include <tree_sitter/api.h>
@@ -370,16 +371,15 @@ FileMetadata parse_python(const std::string& file_path, const std::string& conte
         return metadata;
     }
 
-    TsParser parser;
-    if (!ts_parser_set_language(parser.p, tree_sitter_python())) {
-        return metadata; // ABI mismatch — degrade gracefully
-    }
+    // Thread-local parser reuse (see ts_parser_cache.h).
+    TSParser* parser = thread_parser(tree_sitter_python());
+    if (!parser) return metadata; // ABI mismatch — degrade gracefully
 
     TsTree tree;
     {
         PERF_SCOPE("parser.ts_parse_string.python");
         PERF_VALUE("parser.ts_parse_string.python.bytes", content.size());
-        tree.t = ts_parser_parse_string(parser.p, nullptr, content.c_str(), static_cast<uint32_t>(content.size()));
+        tree.t = ts_parser_parse_string(parser, nullptr, content.c_str(), static_cast<uint32_t>(content.size()));
     }
     if (!tree.t) {
         return metadata; // parsing failure is isolated

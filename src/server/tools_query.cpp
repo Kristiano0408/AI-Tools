@@ -9,6 +9,7 @@
 #include "engine/indexer.h"
 #include "engine/summary_store.h"
 #include "engine/symbol_index.h"
+#include "engine/text_search.h"
 #include "server/workspace_roots.h"
 #include "utils/file_utils.h"
 #include "utils/path_utils.h"
@@ -126,10 +127,21 @@ std::string handle_repository_search(const ToolContext& ctx) {
         if (!scope_prefix.empty() && scope_missing)
             f_scope.reason = "no directory matching " + f_scope.value + " in this repository: the filter matches nothing";
 
-        std::string sql = "SELECT path, language, line_count FROM files WHERE repo_id = ? AND is_deleted = 0 AND path LIKE ?";
-        std::vector<std::string> params = {repo_id, "%" + query + "%"};
-        if (!f_scope.applied.empty()) { sql += " AND path LIKE ?"; params.push_back(f_scope.applied + "%"); }
-        if (!f_file_type.applied.empty()) { sql += " AND file_type = ?"; params.push_back(f_file_type.applied); }
+        const bool use_fts = text_search::can_use_trigram(store, query);
+        std::string sql;
+        std::vector<std::string> params;
+        if (use_fts) {
+            sql = "SELECT f.path, f.language, f.line_count FROM files_fts "
+                  "JOIN files f ON f.file_id = files_fts.rowid WHERE files_fts MATCH ? "
+                  "AND f.repo_id = ? AND f.is_deleted = 0";
+            params = {text_search::literal_trigram_query(query), repo_id};
+        } else {
+            sql = "SELECT f.path, f.language, f.line_count FROM files f "
+                  "WHERE f.repo_id = ? AND f.is_deleted = 0 AND f.path LIKE ?";
+            params = {repo_id, "%" + query + "%"};
+        }
+        if (!f_scope.applied.empty()) { sql += " AND f.path LIKE ?"; params.push_back(f_scope.applied + "%"); }
+        if (!f_file_type.applied.empty()) { sql += " AND f.file_type = ?"; params.push_back(f_file_type.applied); }
         sql += " LIMIT 500";
 
         auto files = store.query(sql, params);
@@ -138,8 +150,9 @@ std::string handle_repository_search(const ToolContext& ctx) {
         }
 
         // Symbol matches within this repository, narrowed by the same filters.
+        // The LIMIT push-down mirrors the files cap above (Phase 3.2).
         auto syms = symbol_index::search_symbols(store, repo_id, query, f_symbol_type.applied,
-                                                 f_scope.applied, f_file_type.applied);
+                                                 f_scope.applied, f_file_type.applied, 500);
         results["symbols"] = json(syms);
     } else {
         // No single repository resolved: search the registry, scoped to the
@@ -151,8 +164,12 @@ std::string handle_repository_search(const ToolContext& ctx) {
         for (const auto& rid : target_ids) {
             repository::RepoInfo info = repository::lookup_repository(rid);
             if (info.repo_id.empty()) continue;
-            knowledge_store::KnowledgeStore repo_store;
-            if (!repository::open_repo_store(info.root_path, repo_store)) continue;
+            // Cached connection: the cross-repository branch used to open a
+            // fresh store (sqlite3_open + PRAGMA bootstrap + schema check) for
+            // every registered repository, on every unscoped search call.
+            knowledge_store::KnowledgeStore* cached = repository::cached_repo_store(info.root_path);
+            if (!cached) continue;
+            knowledge_store::KnowledgeStore& repo_store = *cached;
 
             // The same predicates as the single-repository branch, with the scope
             // resolved against THIS repository's root (a relative scope means
@@ -164,10 +181,21 @@ std::string handle_repository_search(const ToolContext& ctx) {
             if (scope_prefix.empty() && !f_scope.value.empty()) continue; // no such directory in this repository
             if (!scope_prefix.empty()) f_scope.applied = scope_prefix;
 
-            std::string sql = "SELECT path, language, line_count FROM files WHERE path LIKE ? AND is_deleted = 0";
-            std::vector<std::string> params{"%" + query + "%"};
-            if (!scope_prefix.empty()) { sql += " AND path LIKE ?"; params.push_back(scope_prefix + "%"); }
-            if (!f_file_type.applied.empty()) { sql += " AND file_type = ?"; params.push_back(f_file_type.applied); }
+            const bool use_fts = text_search::can_use_trigram(repo_store, query);
+            std::string sql;
+            std::vector<std::string> params;
+            if (use_fts) {
+                sql = "SELECT f.path, f.language, f.line_count FROM files_fts "
+                      "JOIN files f ON f.file_id = files_fts.rowid WHERE files_fts MATCH ? "
+                      "AND f.is_deleted = 0";
+                params = {text_search::literal_trigram_query(query)};
+            } else {
+                sql = "SELECT f.path, f.language, f.line_count FROM files f "
+                      "WHERE f.path LIKE ? AND f.is_deleted = 0";
+                params = {"%" + query + "%"};
+            }
+            if (!scope_prefix.empty()) { sql += " AND f.path LIKE ?"; params.push_back(scope_prefix + "%"); }
+            if (!f_file_type.applied.empty()) { sql += " AND f.file_type = ?"; params.push_back(f_file_type.applied); }
             sql += " LIMIT 200";
 
             auto files = repo_store.query(sql, params);
@@ -176,8 +204,9 @@ std::string handle_repository_search(const ToolContext& ctx) {
                                             {"line_count", std::stoi(f[2])}, {"repo_id", rid}});
             }
 
+            // LIMIT push-down mirrors the files cap above (Phase 3.2).
             auto syms = symbol_index::search_symbols(repo_store, rid, query, f_symbol_type.applied,
-                                                     scope_prefix, f_file_type.applied);
+                                                     scope_prefix, f_file_type.applied, 200);
             for (const auto& s : syms) results["symbols"].push_back(s);
         }
     }
@@ -218,8 +247,11 @@ std::string handle_symbol_search(const ToolContext& ctx) {
         for (const auto& rid : target_ids) {
             repository::RepoInfo info = repository::lookup_repository(rid);
             if (info.repo_id.empty()) continue;
-            knowledge_store::KnowledgeStore repo_store;
-            if (!repository::open_repo_store(info.root_path, repo_store)) continue;
+            // Cached connection (see handle_repository_search): no per-call
+            // store open in the cross-repository loop.
+            knowledge_store::KnowledgeStore* cached = repository::cached_repo_store(info.root_path);
+            if (!cached) continue;
+            knowledge_store::KnowledgeStore& repo_store = *cached;
             auto regions = symbol_index::query_symbol_details(repo_store, rid, name, symbol_type);
             if (regions.empty()) continue;
             // Report the weakest tier across repositories as the confidence the
@@ -334,6 +366,7 @@ std::string handle_file_content(const ToolContext& ctx) {
     indexer::UpdateReport refreshed;
     std::string reindex_failure; // DB-01: set when a self-heal re-index failed at the storage layer
     if (!repo_id.empty() && indexer::needs_indexing(store, abs_path, repo_id)) {
+        invalidate_repo_coverage_cache(repo_id);
         refreshed = indexer::index_file(store, abs_path, repo_id);
         // The self-heal failed at the storage layer (not a skip): the index
         // still does not describe this file. The content itself is read from
@@ -605,6 +638,7 @@ std::string handle_symbol_source(const ToolContext& ctx) {
     // instead of answering from the superseded index.
     indexer::UpdateReport refreshed;
     if (indexer::needs_indexing(store, file_path, repo_id)) {
+        invalidate_repo_coverage_cache(repo_id);
         refreshed = indexer::index_file(store, file_path, repo_id);
     }
 
@@ -1076,6 +1110,7 @@ std::string handle_code_analysis(const ToolContext& ctx) {
     indexer::UpdateReport refreshed;
     std::string reindex_failure; // DB-01: storage failure of the self-heal (DB-01)
     if (want_symbols && !repo_id.empty() && indexer::needs_indexing(store, file_path, repo_id)) {
+        invalidate_repo_coverage_cache(repo_id);
         refreshed = indexer::index_file(store, file_path, repo_id);
         // Same shape as file_content: the symbol counts below read the index,
         // and a failed self-heal means those counts are not trustworthy.

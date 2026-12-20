@@ -8,6 +8,44 @@
 #include <sstream>
 #include <iomanip>
 #include <ctime>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+
+namespace {
+
+// Opened connections, cached for the process lifetime (see repository.h).
+// Keyed by database path; the registry has its own single slot because it is
+// always the same file.
+//
+// The cache is mutex-guarded because callers on different threads (the MCP
+// server's request handlers) can look up the same path concurrently: without
+// the lock two threads could both miss, both open, and one unique_ptr would
+// leak while the map held the loser.
+std::mutex& cache_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+std::unordered_map<std::string, std::unique_ptr<knowledge_store::KnowledgeStore>>&
+open_stores() {
+    static std::unordered_map<std::string, std::unique_ptr<knowledge_store::KnowledgeStore>> stores;
+    return stores;
+}
+
+knowledge_store::KnowledgeStore* open_cached(const std::string& db_path) {
+    std::lock_guard<std::mutex> guard(cache_mutex());
+    auto& stores = open_stores();
+    auto it = stores.find(db_path);
+    if (it != stores.end()) return it->second.get();
+    auto store = std::make_unique<knowledge_store::KnowledgeStore>();
+    if (!store->open(db_path)) return nullptr;
+    knowledge_store::KnowledgeStore* raw = store.get();
+    stores.emplace(db_path, std::move(store));
+    return raw;
+}
+
+} // namespace
 
 namespace repository {
 
@@ -76,9 +114,10 @@ RepoInfo get_or_create_repository(const std::string& root_path) {
         }
     }
 
-    // Register in the global registry
-    knowledge_store::KnowledgeStore registry;
-    if (!registry.open(registry_path())) return info;
+    // Register in the global registry (cached connection: opening it per
+    // call was a repeated sqlite3_open + PRAGMA bootstrap).
+    knowledge_store::KnowledgeStore& registry = registry_store();
+    if (!registry.is_open()) return info;
 
     std::string now = format_timestamp(time(nullptr));
 
@@ -125,8 +164,8 @@ RepoInfo get_or_create_repository(const std::string& root_path) {
 RepoInfo lookup_repository(const std::string& repo_id) {
     PERF_SCOPE("repository.lookup_repository");
     RepoInfo info;
-    knowledge_store::KnowledgeStore registry;
-    if (!registry.open(registry_path())) return info;
+    knowledge_store::KnowledgeStore& registry = registry_store();
+    if (!registry.is_open()) return info;
 
     auto rows = registry.query(
         "SELECT repo_id, root_path, name, created_at, updated_at FROM repositories WHERE repo_id = ?", repo_id);
@@ -149,6 +188,38 @@ bool open_repo_store(const std::string& root_path, knowledge_store::KnowledgeSto
 
 bool repository_exists(const std::string& repo_id) {
     return !lookup_repository(repo_id).repo_id.empty();
+}
+
+// ---- connection reuse ----
+
+// The cache is keyed on the CURRENT data directory, not a process-lifetime
+// singleton: data_dir() reads AI_TOOLS_DATA_DIR, which tests re-point per
+// scenario. A cache that ignored the data directory would answer lookups from
+// a previous registry file (or a previous test's registry) after the
+// environment moved. Keyed on the path, a data-directory change opens a fresh
+// connection automatically; within one data directory it is opened once.
+knowledge_store::KnowledgeStore& registry_store() {
+    const std::string path = registry_path();
+    std::filesystem::create_directories(std::filesystem::path(path).parent_path());
+    if (knowledge_store::KnowledgeStore* registry = open_cached(path)) return *registry;
+
+    // A failed open leaves the fallback closed; callers check is_open() and
+    // degrade exactly as a failed registry open used to.
+    static knowledge_store::KnowledgeStore unavailable_registry;
+    return unavailable_registry;
+}
+
+knowledge_store::KnowledgeStore* cached_repo_store(const std::string& root_path) {
+    PERF_SCOPE("repository.cached_repo_store");
+    std::string db_path = get_db_path(root_path);
+    std::filesystem::create_directories(std::filesystem::path(db_path).parent_path());
+    return open_cached(db_path);
+}
+
+knowledge_store::KnowledgeStore* cached_repo_store_by_id(const std::string& repo_id) {
+    RepoInfo info = lookup_repository(repo_id);
+    if (info.repo_id.empty()) return nullptr;
+    return cached_repo_store(info.root_path);
 }
 
 }

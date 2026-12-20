@@ -56,11 +56,15 @@ std::vector<SymbolRegion> find_symbol_regions(knowledge_store::KnowledgeStore& s
 // by guarded_path). Results show the qualified name when it differs from the bare
 // name (MCP-04 groundwork: that is the string to pass to symbol_summary to select
 // the symbol unambiguously).
+// `limit` is pushed down into the SQL (LIMIT ?) so a broad match on a large repo
+// cannot hand the caller an unbounded vector; the default mirrors the files-query
+// cap used by repository_search. `limit <= 0` means no cap.
 std::vector<std::string> search_symbols(knowledge_store::KnowledgeStore& store, const std::string& repo_id,
                                         const std::string& name,
                                         const std::string& symbol_type = "",
                                         const std::string& scope_dir = "",
-                                        const std::string& file_type = "");
+                                        const std::string& file_type = "",
+                                        int limit = 500);
 
 // Get symbols in a file
 std::vector<std::string> get_file_symbols(knowledge_store::KnowledgeStore& store, const std::string& repo_id, const std::string& file_path);

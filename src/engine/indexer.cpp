@@ -6,7 +6,9 @@
 #include "../utils/file_utils.h"
 #include "../utils/path_utils.h"
 #include "../utils/perf_metrics.h"
+#include "../utils/worker_pool.h"
 #include <iostream>
+#include <cstdlib>
 #include <filesystem>
 #include <algorithm>
 #include <chrono>
@@ -174,6 +176,164 @@ std::vector<std::string> disappeared_files(knowledge_store::KnowledgeStore& stor
     return gone;
 }
 
+// SQLite's datetime('now') renders as "YYYY-MM-DD HH:MM:SS" (UTC). The format
+// is fixed-width, so comparing those strings lexicographically compares them
+// chronologically: no calendar library is needed.
+//
+// Declared above the parallel pipeline because the worker task stamps the
+// verification instant with it (IDX-04).
+std::string to_db_time(std::time_t t) {
+    std::tm tm{};
+    gmtime_r(&t, &tm);
+    char buf[32];
+    if (strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tm) == 0) return "";
+    return buf;
+}
+
+// ---------------------------------------------------------------------------
+// Parallel chunk pipeline (perf refactor).
+//
+// index_repository() used to visit every file serially: one indexed SELECT
+// per file (needs_indexing), one implicit-transaction UPDATE for the files
+// the lookup proved fresh, and one BEGIN/COMMIT per re-indexed file. The
+// CPU-bound half — open+read, SHA-256, tree-sitter parse — ran on a single
+// core while the other cores idled.
+//
+// The pipeline splits that loop into three stages per chunk of files:
+//
+//   1. PREFETCH (main thread): ONE indexed SELECT for the whole chunk
+//      replaces the per-file needs_indexing lookups.
+//   2. WORK (worker pool, per task index): read the file once, hash it,
+//      compare against the prefetched hash, and parse when it changed.
+//      Workers never touch SQLite. Each task writes ONLY its own result
+//      slot, so no lock is needed.
+//   3. WRITE (main thread): unchanged files get their IDX-04 stamp with the
+//      instant the worker measured; changed files go through index_snapshot
+//      exactly as before, one committed transaction per file.
+//
+// The write stage stays serial and per-file, so every existing contract is
+// preserved by construction: DEP-01 (collect dependents before deleting),
+// DEP-03 (propagation inside the snapshot transaction), IDX-03 (one buffer
+// hashed and parsed), IDX-04 (the stamp is the instant of THIS verification,
+// taken by the worker that read the bytes — not the batch's end time).
+// ---------------------------------------------------------------------------
+
+// What the parallel stage decided for one file, written by exactly one task.
+struct ChunkFileResult {
+    enum class Verdict {
+        unchanged,   // hash matches the stored record: stamp only
+        changed,     // needs re-indexing; content holds the snapshot
+        unreadable,  // read failed between the walk and this read
+        skipped      // no parser owns this extension (never reaches the pool)
+    };
+    Verdict verdict = Verdict::skipped;
+    std::string content;      // the snapshot read (moved out when indexed)
+    std::string disk_hash;    // hash of that snapshot
+    std::string verify_stamp; // IDX-04: the instant the bytes were verified
+    parser::FileMetadata metadata; // parsed from the same snapshot on the worker
+};
+
+// What the prefetch stage read from the database for one path.
+struct StoredRecord {
+    bool found = false;
+    bool tombstoned = false;
+    bool marked_stale = false;
+    std::string content_hash;
+};
+
+// One indexed SELECT for a whole chunk: the per-file needs_indexing lookup,
+// hoisted out of the loop. Paths absent from the result are new files.
+bool prefetch_chunk_records(knowledge_store::KnowledgeStore& store, const std::string& repo_id,
+                            const std::vector<std::string>& paths,
+                            std::unordered_map<std::string, StoredRecord>& out) {
+    out.clear();
+    if (paths.empty()) return true;
+    // Chunk-sized IN list: prepared-statement caching makes the parameter
+    // count the only cost, and the chunk bound keeps it well under any limit.
+    std::string sql = "SELECT path, content_hash, stale, is_deleted FROM files "
+                      "WHERE repo_id = ? AND path IN (";
+    for (size_t i = 0; i < paths.size(); ++i) sql += (i ? ",?" : "?");
+    sql += ")";
+
+    std::vector<std::string> params;
+    params.reserve(paths.size() + 1);
+    params.push_back(repo_id);
+    for (const auto& path : paths) params.push_back(path);
+
+    auto rows = store.query(sql, params);
+    if (store.last_query_failed()) return false;
+    for (const auto& row : rows) {
+        if (row.size() < 4) continue;
+        StoredRecord record;
+        record.found = true;
+        record.content_hash = row[1];
+        record.marked_stale = row[2] == "1";
+        record.tombstoned = row[3] == "1";
+        out.emplace(row[0], record);
+    }
+    return true;
+}
+
+// The context one worker run receives. Declared at namespace scope because
+// the task contract is a plain function pointer (worker_pool.h): no capture,
+// no std::function, just this struct plus the task index.
+struct ChunkWorkCtx {
+    const std::vector<std::string>* paths;
+    const std::unordered_map<std::string, StoredRecord>* records;
+    ChunkFileResult* results;
+};
+
+// The worker task: read/hash/parse for one file, with no SQLite access.
+// Writes results[index] only; the bytes, hash, and metadata all describe the
+// same snapshot (IDX-03).
+void chunk_work_task(void* ctx, int index) {
+    ChunkWorkCtx& work = *static_cast<ChunkWorkCtx*>(ctx);
+    const std::string& path = (*work.paths)[index];
+    ChunkFileResult& result = work.results[index];
+
+    const auto it = work.records->find(path);
+    const bool has_record = it != work.records->end();
+    const bool superseded = !has_record || it->second.tombstoned || it->second.marked_stale;
+
+    std::string content;
+    if (!parser::detail::read_file_content(path, content)) {
+        result.verdict = ChunkFileResult::Verdict::unreadable;
+        return;
+    }
+
+    result.disk_hash = content_hasher::compute_string_hash(content);
+
+    // IDX-03 retry shape, preserved from the serial loop: when the bytes read
+    // here hash differently from the record the comparison used, the file
+    // moved under the scan — read once more so the snapshot indexed below is
+    // internally consistent (hash and parse see the same bytes).
+    if (has_record && !superseded && !it->second.content_hash.empty() &&
+        result.disk_hash != it->second.content_hash) {
+        PERF_COUNTER("indexer.index_repository.snapshot_retry");
+        if (parser::detail::read_file_content(path, content)) {
+            result.disk_hash = content_hasher::compute_string_hash(content);
+        }
+    }
+
+    if (has_record && !superseded && result.disk_hash == it->second.content_hash) {
+        // Unchanged: the instant below is the verification instant the serial
+        // loop's std::time(nullptr) at stamp time provided — taken here, when
+        // the bytes were actually read, so a file edited mid-chunk is never
+        // certified as verified content it no longer holds.
+        result.verify_stamp = to_db_time(std::time(nullptr));
+        result.verdict = ChunkFileResult::Verdict::unchanged;
+        return;
+    }
+
+    // Changed (or new or resurrected): parse before handing off to the serial
+    // writer. The thread-local parser cache keeps one TSParser per worker.
+    const std::string extension = path_utils::get_extension(path);
+    const std::string language = parser::get_language_from_extension(extension);
+    result.metadata = parser::parse_file(path, language, content);
+    result.content = std::move(content);
+    result.verdict = ChunkFileResult::Verdict::changed;
+}
+
 // Files still on disk that included one of the deleted files. Their record is
 // marked stale, while the edges still exist to find them (IDX-02): without
 // this, the tombstone swallows the only trace of who depended on the deleted
@@ -337,17 +497,6 @@ StateSnapshot read_state(knowledge_store::KnowledgeStore& store, const std::stri
     st.last_full_index_at = rows[0][5];
     st.last_error = rows[0][6];
     return st;
-}
-
-// SQLite's datetime('now') renders as "YYYY-MM-DD HH:MM:SS" (UTC). The format
-// is fixed-width, so comparing those strings lexicographically compares them
-// chronologically: no calendar library is needed.
-std::string to_db_time(std::time_t t) {
-    std::tm tm{};
-    gmtime_r(&t, &tm);
-    char buf[32];
-    if (strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tm) == 0) return "";
-    return buf;
 }
 
 // Translate a filesystem clock time point into an absolute wall-clock time.
@@ -866,9 +1015,13 @@ bool needs_indexing(knowledge_store::KnowledgeStore& store, const std::string& f
     return changed;
 }
 
-UpdateReport index_snapshot(knowledge_store::KnowledgeStore& store, const std::string& file_path,
-                            const std::string& repo_id, const std::string& content,
-                            bool force_propagate) {
+static UpdateReport index_snapshot_impl(knowledge_store::KnowledgeStore& store,
+                                        const std::string& file_path,
+                                        const std::string& repo_id,
+                                        const std::string& content,
+                                        const std::string* prepared_hash,
+                                        parser::FileMetadata* prepared_metadata,
+                                        bool force_propagate) {
     PERF_SCOPE("indexer.index_snapshot");
     // Single source of truth for one file's derived knowledge (IDX-03): the
     // caller hands over the exact bytes to be hashed, and every artifact
@@ -903,7 +1056,8 @@ UpdateReport index_snapshot(knowledge_store::KnowledgeStore& store, const std::s
     }
 
     // Hash the snapshot (identical to hashing the file: same byte sequence).
-    std::string file_hash = content_hasher::compute_string_hash(content);
+    std::string file_hash = prepared_hash ? *prepared_hash
+                                          : content_hasher::compute_string_hash(content);
     report.content_hash = file_hash;
 
     // Supersession gate: the stored knowledge is replaced only when a live
@@ -934,7 +1088,9 @@ UpdateReport index_snapshot(knowledge_store::KnowledgeStore& store, const std::s
     }
 
     // Parse the same snapshot.
-    parser::FileMetadata metadata = parser::parse_file(file_path, language, content);
+    parser::FileMetadata metadata = prepared_metadata
+                                        ? std::move(*prepared_metadata)
+                                        : parser::parse_file(file_path, language, content);
 
     PERF_VALUE("indexer.index_snapshot.symbols", metadata.symbols.size());
     PERF_VALUE("indexer.index_snapshot.dependencies", metadata.dependencies.size());
@@ -1417,6 +1573,13 @@ UpdateReport index_snapshot(knowledge_store::KnowledgeStore& store, const std::s
     return report;
 }
 
+UpdateReport index_snapshot(knowledge_store::KnowledgeStore& store, const std::string& file_path,
+                            const std::string& repo_id, const std::string& content,
+                            bool force_propagate) {
+    return index_snapshot_impl(store, file_path, repo_id, content, nullptr, nullptr,
+                               force_propagate);
+}
+
 UpdateReport index_file(knowledge_store::KnowledgeStore& store, const std::string& file_path, const std::string& repo_id) {
     PERF_SCOPE("indexer.index_file");
     // Read-once wrapper over index_snapshot: the file is opened a single time
@@ -1572,51 +1735,90 @@ FullScanResult index_repository(knowledge_store::KnowledgeStore& store, const st
     std::unordered_set<std::string> refreshed;
     int per_file_lookup_calls = 0;
     int per_file_stamp_writes = 0;
-    for (const std::string& path : disk.files) {
-        std::string disk_hash;
-        if (!needs_indexing(store, path, repo_id, &disk_hash)) {
-            PERF_COUNTER("indexer.index_repository.unchanged_skipped");
-            ++per_file_lookup_calls;
-            std::string verified_at = to_db_time(std::time(nullptr));
-            if (store.execute(
-                    "UPDATE files SET content_verified_at = ? "
-                    "WHERE repo_id = ? AND path = ? AND is_deleted = 0",
-                    verified_at, repo_id, path) != SQLITE_OK) {
-                return fail("content verification stamping failed: " + store.get_error());
-            }
-            ++per_file_stamp_writes;
-            scan_result.files_verified++;
-            continue;
-        }
-        ++per_file_lookup_calls;
 
-        std::string content;
-        if (!parser::detail::read_file_content(path, content)) {
-            // The file disappeared or became unreadable between the walk and
-            // this read; the next full scan's reconciliation (IDX-02) handles
-            // the tombstone. Skipping here keeps the index consistent rather
-            // than half-writing a file that is gone.
-            PERF_COUNTER("indexer.index_repository.unreadable");
-            continue;
-        }
-        if (!disk_hash.empty() && content_hasher::compute_string_hash(content) != disk_hash) {
-            PERF_COUNTER("indexer.index_repository.snapshot_retry");
-            if (parser::detail::read_file_content(path, content)) {
-                // Even if it changed again, the snapshot indexed below is
-                // internally consistent: hash and parse see these bytes.
-            }
-        }
+    // Chunked pipeline: prefetch the chunk's records in ONE query, run the
+    // read/hash/compare/parse stage on the worker pool, then write serially.
+    // Chunk size bounds the prefetch parameter count and keeps the write
+    // stage's transactions short; AI_TOOLS_INDEX_BATCH_FILES overrides it.
+    int batch_size = 512;
+    if (const char* env = std::getenv("AI_TOOLS_INDEX_BATCH_FILES")) {
+        char* end = nullptr;
+        const long value = std::strtol(env, &end, 10);
+        if (end != env && value > 0) batch_size = static_cast<int>(std::min(value, 900L));
+    }
+    worker_pool::Pool pool; // AI_TOOLS_INDEX_WORKERS; 0 = inline, identical results
 
-        auto report = index_snapshot(store, path, repo_id, content);
-        if (!report.indexed)
-            return fail("file update failed for " + path + ": " + report.error);
-        scan_result.files_refreshed++;
-        // DEP-03: re-indexing a changed file inside the scan propagates
-        // through the same transaction the snapshot was written in, so a
-        // header refreshed here never leaves its includers holding symbols
-        // derived from the superseded version.
-        scan_result.dependents_invalidated += static_cast<int>(report.dependents.size());
-        for (const auto& dependent : report.dependents) pending_dependents.insert(dependent);
+    std::unordered_map<std::string, StoredRecord> chunk_records;
+    for (size_t base = 0; base < disk.files.size(); base += static_cast<size_t>(batch_size)) {
+        const size_t end = std::min(disk.files.size(), base + static_cast<size_t>(batch_size));
+        const std::vector<std::string> chunk(disk.files.begin() + static_cast<long>(base),
+                                            disk.files.begin() + static_cast<long>(end));
+
+        // Stage 1: one indexed SELECT for the whole chunk (the per-file
+        // needs_indexing lookup, hoisted out of the loop).
+        if (!prefetch_chunk_records(store, repo_id, chunk, chunk_records))
+            return fail("index chunk record prefetch failed: " + store.get_error());
+        per_file_lookup_calls += static_cast<int>(chunk.size());
+
+        // Stage 2: the CPU-bound work, in parallel. Each task writes only its
+        // own result slot, so no lock protects the vector.
+        std::vector<ChunkFileResult> results(chunk.size());
+        ChunkWorkCtx work{&chunk, &chunk_records, results.data()};
+        pool.run(chunk_work_task, &work, static_cast<int>(chunk.size()));
+
+        // Stage 3: serial writes inside one transaction per chunk. The
+        // index_snapshot transactions become SAVEPOINTs, so each file keeps
+        // its local rollback boundary while the chunk commits only once.
+        knowledge_store::KnowledgeStore::Transaction chunk_tx(store, "index_chunk");
+        if (chunk_tx.begin_failed()) return fail("cannot start index chunk: " + chunk_tx.error());
+        for (size_t i = 0; i < chunk.size(); ++i) {
+            ChunkFileResult& result = results[i];
+            const std::string& path = chunk[i];
+
+            switch (result.verdict) {
+                case ChunkFileResult::Verdict::unreadable:
+                    // The file disappeared or became unreadable between the
+                    // walk and this read; the next full scan's reconciliation
+                    // (IDX-02) handles the tombstone. Skipping keeps the index
+                    // consistent rather than half-writing a file that is gone.
+                    PERF_COUNTER("indexer.index_repository.unreadable");
+                    continue;
+                case ChunkFileResult::Verdict::unchanged:
+                    PERF_COUNTER("indexer.index_repository.unchanged_skipped");
+                    if (store.execute(
+                            "UPDATE files SET content_verified_at = ? "
+                            "WHERE repo_id = ? AND path = ? AND is_deleted = 0",
+                            result.verify_stamp, repo_id, path) != SQLITE_OK) {
+                        chunk_tx.rollback();
+                        return fail("content verification stamping failed: " + store.get_error());
+                    }
+                    ++per_file_stamp_writes;
+                    scan_result.files_verified++;
+                    continue;
+                case ChunkFileResult::Verdict::changed:
+                    break; // falls through to the snapshot below
+                case ChunkFileResult::Verdict::skipped:
+                    continue; // no parser owns this extension (unreachable here)
+            }
+
+            auto report = index_snapshot_impl(store, path, repo_id, result.content,
+                                              &result.disk_hash, &result.metadata,
+                                              /*force_propagate=*/false);
+            result.content.clear(); // release the snapshot buffer
+            if (!report.indexed) {
+                chunk_tx.rollback();
+                return fail("file update failed for " + path + ": " + report.error);
+            }
+            scan_result.files_refreshed++;
+            // DEP-03: re-indexing a changed file inside the scan propagates
+            // through the same transaction the snapshot was written in, so a
+            // header refreshed here never leaves its includers holding symbols
+            // derived from the superseded version.
+            scan_result.dependents_invalidated += static_cast<int>(report.dependents.size());
+            for (const auto& dependent : report.dependents) pending_dependents.insert(dependent);
+        }
+        if (!chunk_tx.commit())
+            return fail("index chunk commit failed: " + chunk_tx.error());
     }
 
     // FS-01 baseline: the per-file cost of a full scan.
@@ -1652,25 +1854,50 @@ FullScanResult index_repository(knowledge_store::KnowledgeStore& store, const st
         queue.clear();
         scan_result.stabilization_passes++;
 
+        std::vector<std::string> refresh_paths;
         for (const std::string& candidate : round) {
             std::string record = stale_dependent_to_refresh(store, repo_id, candidate);
-            if (record.empty()) continue; // fresh already, tombstoned, or gone
+            if (!record.empty()) refresh_paths.push_back(std::move(record));
+        }
+        if (refresh_paths.empty()) continue;
 
-            std::string content;
-            if (!parser::detail::read_file_content(record, content)) {
+        std::unordered_map<std::string, StoredRecord> stale_records;
+        stale_records.reserve(refresh_paths.size());
+        for (const auto& path : refresh_paths) {
+            StoredRecord record;
+            record.found = true;
+            record.marked_stale = true;
+            stale_records.emplace(path, std::move(record));
+        }
+        std::vector<ChunkFileResult> results(refresh_paths.size());
+        ChunkWorkCtx work{&refresh_paths, &stale_records, results.data()};
+        pool.run(chunk_work_task, &work, static_cast<int>(refresh_paths.size()));
+
+        knowledge_store::KnowledgeStore::Transaction round_tx(store, "stabilization_round");
+        if (round_tx.begin_failed())
+            return fail("cannot start dependent refresh round: " + round_tx.error());
+        for (size_t i = 0; i < refresh_paths.size(); ++i) {
+            ChunkFileResult& result = results[i];
+            const std::string& record = refresh_paths[i];
+            if (result.verdict == ChunkFileResult::Verdict::unreadable) {
                 PERF_COUNTER("indexer.index_repository.stabilization_unreadable");
                 continue; // reconciliation (IDX-02) owns a file that vanished
             }
-
-            auto report = index_snapshot(store, record, repo_id, content);
-            if (!report.indexed)
+            auto report = index_snapshot_impl(store, record, repo_id, result.content,
+                                              &result.disk_hash, &result.metadata,
+                                              /*force_propagate=*/false);
+            if (!report.indexed) {
+                round_tx.rollback();
                 return fail("dependent refresh failed for " + record + ": " + report.error);
+            }
             scan_result.dependents_refreshed++;
             scan_result.dependents_invalidated += static_cast<int>(report.dependents.size());
             for (const auto& dependent : report.dependents) {
                 if (refreshed.insert(dependent).second) queue.push_back(dependent);
             }
         }
+        if (!round_tx.commit())
+            return fail("dependent refresh round commit failed: " + round_tx.error());
     }
     if (!queue.empty()) {
         // The bound was reached with work still pending: leave the records

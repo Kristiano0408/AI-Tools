@@ -318,6 +318,13 @@ Line statistics (code/comment/blank) plus symbol-type counts from the index.
 ### Initial Indexing
 Triggered on first use of a new repository or when no indexing state exists.
 
+Repository scans process files in bounded chunks. A fixed worker pool performs
+file reads, SHA-256 hashing, and parsing in parallel; SQLite remains confined to
+the calling thread and commits each chunk transactionally. `AI_TOOLS_INDEX_WORKERS`
+overrides the worker count (`0` forces serial execution); the default uses the
+available hardware concurrency. `AI_TOOLS_INDEX_BATCH_FILES` sets the chunk size
+(default `512`).
+
 1. Walk the repository tree (respecting `.gitignore` and common exclusions)
 2. Classify each file: language, file type, binary vs text — only files whose extension the index owns are walked (see Language Support above); a file no parser owns is never even read
 3. Compute content hash for each file
@@ -355,6 +362,18 @@ Files removed from disk (by any tool: `git rm`, an editor, a shell command) are 
 5. A tombstoned file that reappears on disk is resurrected by the next index (record becomes live again, edges re-created)
 
 Until reconciliation runs, a repository whose tracked files no longer match disk is reported as `index_stale` (never `index_full`), so repo-level queries rescan instead of answering from a stale index. Coverage freshness is content-based: full scans stamp `content_verified_at` even for unchanged files, and a newer mtime is checked against the stored content hash before the index is rejected. If a scan completes but coverage still cannot be trusted, repo-level tools return `index_status: "index_stale_after_scan"` with a diagnostic hint and touched paths instead of an empty result indistinguishable from no matches. `index_coverage` may include `touched_files`, `touched_paths`, and `coverage_certified_at`.
+
+Repo-level query gating performs a bounded coverage walk. `AI_TOOLS_AUTO_INDEX_LIMIT`
+sets the implicit-index/walk limit (default `60000`); larger repositories require
+an explicit `index` call. A verified `full_fresh` gate result is reused for
+`AI_TOOLS_COVERAGE_GATE_MS` milliseconds (default `10000`) and invalidated by
+server-known index writes. Changes made outside the server are detected at the
+next gate after that TTL. Set the TTL to `0` to disable this cache.
+
+Substring searches use SQLite FTS5 with the trigram tokenizer when the system
+SQLite provides it. Existing databases are backfilled once and maintained by
+triggers. SQLite builds without FTS5/trigram keep the same `LIKE` behavior; short
+queries also use `LIKE`.
 
 ---
 
@@ -440,27 +459,33 @@ AI-Tools/
 │   │   ├── tools_query.cpp      # Read-only handlers (search/content/graph)
 │   │   ├── tools_actions.cpp    # summary/index/edit/execute handlers
 │   ├── engine/
-│   │   ├── repository.cpp       # Repository identity manager
-│   │   ├── knowledge_store.cpp  # SQLite knowledge store
+│   │   ├── repository.cpp       # Repository identity manager + cached store registry
+│   │   ├── knowledge_store.cpp  # SQLite knowledge store (prepared-statement cache, PRAGMAs, FTS5)
 │   │   ├── content_hasher.cpp   # SHA-256 content hashing
 │   │   ├── cache_manager.cpp    # Cache validity & invalidation
-│   │   ├── indexer.cpp          # Incremental indexing driver
+│   │   ├── indexer.cpp          # Incremental indexing driver (parallel chunk pipeline)
+│   │   ├── text_search.cpp      # FTS5 trigram search helpers + LIKE fallback detection
 │   │   ├── parser.cpp           # Language dispatch + basic metadata
 │   │   ├── parser/
 │   │   │   ├── cpp_parser.cpp   # C/C++ tree-sitter parser
 │   │   │   ├── cuda_parser.cpp  # CUDA tree-sitter parser
-│   │   │   └── python_parser.cpp# Python tree-sitter parser
+│   │   │   ├── python_parser.cpp# Python tree-sitter parser
+│   │   │   └── ts_parser_cache  # Thread-local TSParser cache (zero-overhead reuse)
 │   │   ├── dependency_graph.cpp # Dependency analysis
-│   │   ├── symbol_index.cpp     # Symbol queries
+│   │   ├── symbol_index.cpp     # Symbol queries (LIMIT push-down)
 │   │   └── summary_store.cpp    # Semantic summary store
 │   └── utils/
 │       ├── path_utils.cpp       # Path validation & repository boundary
-│       └── file_utils.cpp       # File I/O utilities
+│       ├── file_utils.cpp       # File I/O utilities
+│       ├── worker_pool.cpp      # Raw function-pointer worker pool (AI_TOOLS_INDEX_WORKERS)
+│       └── process_runner.cpp   # External process execution helper
 ├── tests/
 │   ├── test_main.cpp            # Aggregate test runner
 │   ├── test_parsers.cpp         # Parser + indexer end-to-end tests
 │   ├── test_store.cpp           # Store / cache / repository tests
 │   ├── test_symbol_summaries.cpp # Per-symbol summary tests (SUM-01)
+│   ├── test_text_search.cpp      # FTS5 trigram / LIKE fallback tests
+│   ├── test_index_parallel.cpp   # Parallel vs serial indexing equivalence tests
 │   └── test_tools.cpp           # Tool layer + JSON-RPC server tests
 └── third_party/
     ├── tree-sitter/             # tree-sitter runtime
@@ -474,7 +499,7 @@ AI-Tools/
 ### Prerequisites
 - C++23 compiler (gcc 13+)
 - CMake 3.16+
-- SQLite3 and OpenSSL development libraries
+- SQLite3 and OpenSSL development libraries (FTS5 trigram is optional; searches fall back to `LIKE`)
 - pkg-config
 
 ### Build

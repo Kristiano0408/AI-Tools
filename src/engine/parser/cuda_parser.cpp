@@ -2,6 +2,7 @@
 #include "../parser.h"
 #include "call_decl_utils.h"
 #include "declaration_collector.h"
+#include "ts_parser_cache.h"
 #include "../../utils/perf_metrics.h"
 
 #include <cctype>
@@ -309,16 +310,15 @@ FileMetadata parse_cuda(const std::string& file_path, const std::string& content
         return metadata;
     }
 
-    TsParser parser;
-    if (!ts_parser_set_language(parser.p, tree_sitter_cpp())) {
-        return metadata; // ABI mismatch — degrade gracefully
-    }
+    // Thread-local parser reuse (see ts_parser_cache.h).
+    TSParser* parser = thread_parser(tree_sitter_cpp());
+    if (!parser) return metadata; // ABI mismatch — degrade gracefully
 
     TsTree tree;
     {
         PERF_SCOPE("parser.ts_parse_string.cuda");
         PERF_VALUE("parser.ts_parse_string.cuda.bytes", content.size());
-        tree.t = ts_parser_parse_string(parser.p, nullptr, content.c_str(), static_cast<uint32_t>(content.size()));
+        tree.t = ts_parser_parse_string(parser, nullptr, content.c_str(), static_cast<uint32_t>(content.size()));
     }
     if (!tree.t) {
         return metadata; // parsing failure is isolated

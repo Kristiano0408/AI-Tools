@@ -45,6 +45,7 @@ std::string handle_summary(const ToolContext& ctx) {
         // invalidates what was derived from the superseded version (DEP-03).
         indexer::UpdateReport refresh;
         if (indexer::needs_indexing(store, file_path, repo_id)) {
+            invalidate_repo_coverage_cache(repo_id);
             refresh = indexer::index_file(store, file_path, repo_id);
         }
         auto indexed = store.query("SELECT file_id FROM files WHERE repo_id = ? AND path = ?", repo_id, file_path);
@@ -321,6 +322,7 @@ std::string handle_symbol_summary(const ToolContext& ctx) {
     // feature reads and writes against.
     indexer::UpdateReport refresh;
     if (indexer::needs_indexing(store, file_path, repo_id)) {
+        invalidate_repo_coverage_cache(repo_id);
         refresh = indexer::index_file(store, file_path, repo_id);
     }
 
@@ -507,6 +509,7 @@ std::string handle_index(const ToolContext& ctx) {
         // knowledge and invalidates everything derived from the version it
         // replaced, in the same transaction. Indexing a changed header through
         // this tool never leaves its includers with stale symbols/summaries.
+        invalidate_repo_coverage_cache(repo_id);
         auto report = indexer::index_file(store, file_path, repo_id);
         json single = {{"indexed", file_path}};
         if (!report.indexed && (report.skipped_language || report.unreadable))
@@ -531,6 +534,7 @@ std::string handle_index(const ToolContext& ctx) {
         return tool_result(single);
     }
 
+    invalidate_repo_coverage_cache(repo_id);
     indexer::FullScanResult scan = indexer::index_repository(store, repo_id);
     json result = {{"repo_id", repo_id}, {"root_path", repo.root_path}};
     if (!scan.ok) {
@@ -646,6 +650,7 @@ std::string handle_edit(const ToolContext& ctx) {
     // force_propagate keeps the documented edit guarantee (an edit always
     // reconciles its dependents) even when the new bytes happen to match what
     // was already stored.
+    invalidate_repo_coverage_cache(repo_id);
     auto invalidated = indexer::index_snapshot(store, file_path, repo_id, joined,
                                                /*force_propagate=*/true);
 

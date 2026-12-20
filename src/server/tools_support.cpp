@@ -17,6 +17,9 @@
 #include <map>
 #include <optional>
 #include <sstream>
+#include <chrono>
+#include <mutex>
+#include <unordered_map>
 
 namespace tools {
 
@@ -44,10 +47,14 @@ json& workspace_ambiguity_hints() {
 }
 
 // Registered repositories (repo_id) from the global registry.
+// The registry connection is cached (repository::registry_store()): opening
+// registry.db per call was a repeated sqlite3_open + WAL/busy_timeout/
+// foreign_keys PRAGMA bootstrap on every resolve_repo() and every unscoped
+// search.
 std::vector<std::string> registered_repo_ids() {
     std::vector<std::string> ids;
-    knowledge_store::KnowledgeStore registry;
-    if (registry.open(repository::registry_db_path())) {
+    knowledge_store::KnowledgeStore& registry = repository::registry_store();
+    if (registry.is_open()) {
         for (const auto& row : registry.query("SELECT repo_id FROM repositories")) {
             if (!row.empty()) ids.push_back(row[0]);
         }
@@ -61,8 +68,13 @@ std::vector<std::string> registered_repo_ids() {
 // (roots/list), then the server's cwd, then — only when the client announced
 // no roots — the single registered repository. The last fallback is skipped
 // once roots are known so unrelated projects never leak into results.
-// Opens the per-repository store and returns its identity.
-std::string resolve_repo(const json& arguments, knowledge_store::KnowledgeStore& store) {
+//
+// Returns the identity and fills `store` from the CACHED per-repository
+// connection (repository::cached_repo_store): opening it per call was a
+// repeated sqlite3_open + PRAGMA bootstrap + schema check on every tool call.
+// Returns "" when no repository could be resolved; the caller then uses a
+// closed fallback store, exactly as a failed open used to.
+std::string resolve_repo(const json& arguments, knowledge_store::KnowledgeStore*& store) {
     PERF_SCOPE("tools.resolve_repo");
     workspace_ambiguity_hints() = json::object(); // recompute per call
     if (arguments.contains("repo_id") && !arguments["repo_id"].is_null()) {
@@ -70,7 +82,9 @@ std::string resolve_repo(const json& arguments, knowledge_store::KnowledgeStore&
         std::string repo_id = arguments["repo_id"].get<std::string>();
         repository::RepoInfo info = repository::lookup_repository(repo_id);
         if (info.repo_id.empty()) return "";
-        if (!store.open(info.db_path)) return "";
+        knowledge_store::KnowledgeStore* cached = repository::cached_repo_store(info.root_path);
+        if (!cached) return "";
+        store = cached;
         return repo_id;
     }
     if (arguments.contains("path") && !arguments["path"].is_null()) {
@@ -87,14 +101,18 @@ std::string resolve_repo(const json& arguments, knowledge_store::KnowledgeStore&
             repository::RepoInfo info = repository::lookup_repository(id);
             if (info.repo_id.empty()) continue;
             if (path_utils::is_within_repository(info.root_path, root)) {
-                if (!store.open(info.db_path)) return "";
+                knowledge_store::KnowledgeStore* cached = repository::cached_repo_store(info.root_path);
+                if (!cached) return "";
+                store = cached;
                 return info.repo_id;
             }
         }
 
         repository::RepoInfo info = repository::get_or_create_repository(root);
         if (info.repo_id.empty()) return "";
-        if (!store.open(info.db_path)) return "";
+        knowledge_store::KnowledgeStore* cached = repository::cached_repo_store(info.root_path);
+        if (!cached) return "";
+        store = cached;
         return info.repo_id;
     }
 
@@ -137,7 +155,10 @@ std::string resolve_repo(const json& arguments, knowledge_store::KnowledgeStore&
         }
         if (!matches.empty()) {
             repository::RepoInfo info = repository::lookup_repository(matches[0]);
-            if (!info.repo_id.empty() && store.open(info.db_path)) return info.repo_id;
+            if (!info.repo_id.empty()) {
+                knowledge_store::KnowledgeStore* cached = repository::cached_repo_store(info.root_path);
+                if (cached) { store = cached; return info.repo_id; }
+            }
         }
         return ""; // roots announced but no registered repository matches them
     }
@@ -151,8 +172,8 @@ std::string resolve_repo(const json& arguments, knowledge_store::KnowledgeStore&
             repository::RepoInfo info = repository::lookup_repository(id);
             if (info.repo_id.empty()) continue;
             if (path_utils::is_within_repository(info.root_path, cwd)) {
-                if (!store.open(info.db_path)) return "";
-                return info.repo_id;
+                knowledge_store::KnowledgeStore* cached = repository::cached_repo_store(info.root_path);
+                if (cached) { store = cached; return info.repo_id; }
             }
         }
     }
@@ -160,7 +181,10 @@ std::string resolve_repo(const json& arguments, knowledge_store::KnowledgeStore&
     // roots support never need to manage repo identities).
     if (registered.size() == 1) {
         repository::RepoInfo info = repository::lookup_repository(registered[0]);
-        if (!info.repo_id.empty() && store.open(info.db_path)) return info.repo_id;
+        if (!info.repo_id.empty()) {
+            knowledge_store::KnowledgeStore* cached = repository::cached_repo_store(info.root_path);
+            if (cached) { store = cached; return info.repo_id; }
+        }
     }
     return "";
 }
@@ -536,7 +560,42 @@ namespace {
 
 // Repositories above this size are never auto-indexed implicitly: the caller
 // has to ask for it explicitly instead of being blocked by a long scan.
-constexpr int kAutoIndexLimit = 10000;
+int auto_index_limit() {
+    constexpr int kDefaultLimit = 60000;
+    const char* raw = std::getenv("AI_TOOLS_AUTO_INDEX_LIMIT");
+    if (!raw || !*raw) return kDefaultLimit;
+    char* end = nullptr;
+    const long value = std::strtol(raw, &end, 10);
+    if (end == raw || *end != '\0' || value <= 0 || value > 10000000)
+        return kDefaultLimit;
+    return static_cast<int>(value);
+}
+
+int coverage_gate_ttl_ms() {
+    constexpr int kDefaultTtl = 10000;
+    const char* raw = std::getenv("AI_TOOLS_COVERAGE_GATE_MS");
+    if (!raw || !*raw) return kDefaultTtl;
+    char* end = nullptr;
+    const long value = std::strtol(raw, &end, 10);
+    if (end == raw || *end != '\0' || value < 0 || value > 3600000)
+        return kDefaultTtl;
+    return static_cast<int>(value);
+}
+
+struct CoverageCacheEntry {
+    indexer::Coverage coverage;
+    std::chrono::steady_clock::time_point checked_at;
+};
+
+std::mutex& coverage_cache_mutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::unordered_map<std::string, CoverageCacheEntry>& coverage_cache() {
+    static std::unordered_map<std::string, CoverageCacheEntry> entries;
+    return entries;
+}
 
 void coverage_json(const indexer::Coverage& cov, json& out) {
     json c;
@@ -616,14 +675,33 @@ bool ensure_repo_indexed(knowledge_store::KnowledgeStore& store, const std::stri
     PERF_SCOPE("tools.ensure_repo_indexed");
     if (repo_id.empty() || repo.root_path.empty()) return true; // nothing to ensure
 
+    const int ttl_ms = coverage_gate_ttl_ms();
+    if (ttl_ms > 0) {
+        std::lock_guard<std::mutex> lock(coverage_cache_mutex());
+        auto it = coverage_cache().find(repo_id);
+        if (it != coverage_cache().end() &&
+            std::chrono::steady_clock::now() - it->second.checked_at <
+                std::chrono::milliseconds(ttl_ms) &&
+            it->second.coverage.coverage == indexer::IndexCoverage::full_fresh) {
+            coverage_json(it->second.coverage, result);
+            result["index_status"] = "index_full";
+            PERF_COUNTER("tools.ensure_repo_indexed.coverage_cache_hit");
+            return true;
+        }
+    }
+
     // Ground truth walk, bounded: never let a huge repository turn a query
     // into a minutes-long scan. The bound is only a guard here; the full scan
     // itself uses the real coverage.
-    const int kBudget = kAutoIndexLimit;
+    const int kBudget = auto_index_limit();
 
     indexer::Coverage before = indexer::repo_coverage(store, repo_id, kBudget);
     if (before.coverage == indexer::IndexCoverage::full_fresh) {
         PERF_COUNTER("tools.ensure_repo_indexed.full_covered");
+        if (ttl_ms > 0) {
+            std::lock_guard<std::mutex> lock(coverage_cache_mutex());
+            coverage_cache()[repo_id] = {before, std::chrono::steady_clock::now()};
+        }
         coverage_json(before, result);
         result["index_status"] = "index_full";
         return true;
@@ -640,7 +718,7 @@ bool ensure_repo_indexed(knowledge_store::KnowledgeStore& store, const std::stri
         return false;
     }
 
-    if (before.walk_truncated || before.files_total > kAutoIndexLimit) {
+    if (before.walk_truncated || before.files_total > kBudget) {
         // Repository larger than the implicit-index budget, with or without a
         // partial index: say so instead of blocking the call with a scan whose
         // cost nobody asked for.
@@ -666,6 +744,10 @@ bool ensure_repo_indexed(knowledge_store::KnowledgeStore& store, const std::stri
     }
 
     indexer::Coverage after = indexer::repo_coverage(store, repo_id, kBudget);
+    if (after.coverage == indexer::IndexCoverage::full_fresh && ttl_ms > 0) {
+        std::lock_guard<std::mutex> lock(coverage_cache_mutex());
+        coverage_cache()[repo_id] = {after, std::chrono::steady_clock::now()};
+    }
     coverage_json(after, result);
     if (before.coverage == indexer::IndexCoverage::partial) {
         result["note"] = "The index only covered individual files; a full repository scan was run first.";
@@ -695,6 +777,11 @@ bool ensure_repo_indexed(knowledge_store::KnowledgeStore& store, const std::stri
                      "(edited, moved, or unreadable since the scan) and call the index tool "
                      "with repo_id to re-scan.";
     return false;
+}
+
+void invalidate_repo_coverage_cache(const std::string& repo_id) {
+    std::lock_guard<std::mutex> lock(coverage_cache_mutex());
+    coverage_cache().erase(repo_id);
 }
 
 // ---- pagination ----

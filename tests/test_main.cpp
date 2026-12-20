@@ -11,6 +11,8 @@ int run_symbol_summary_tests();
 int run_repo_summary_tests();
 int run_call_graph_quality_tests();
 int run_scan_bench_tests();
+int run_text_search_tests();
+int run_index_parallel_tests();
 
 int main() {
     int total = 0;
@@ -39,6 +41,12 @@ int main() {
     total += run_scan_bench_tests();
     std::cout << "\n=== Tools / server tests ===\n";
     total += run_tools_tests();
+
+    std::cout << "\n=== Text search (FTS5 / LIKE fallback) ===\n";
+    total += run_text_search_tests();
+
+    std::cout << "\n=== Parallel indexing equivalence ===\n";
+    total += run_index_parallel_tests();
 
     std::cout << "\n" << (total == 0 ? "ALL TESTS PASSED" : std::to_string(total) + " TOTAL FAILURES") << "\n";
     return total == 0 ? 0 : 1;

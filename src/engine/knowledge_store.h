@@ -33,7 +33,18 @@ public:
 
     KnowledgeStore();
     ~KnowledgeStore();
-    
+
+    // Move semantics: the connection cache hands a cached store to a caller
+    // by moving it (repository::cached_repo_store + move), so the moved-from
+    // store must be left CLOSED, not holding a dangling sqlite3*.
+    KnowledgeStore(KnowledgeStore&& other) noexcept;
+    KnowledgeStore& operator=(KnowledgeStore&& other) noexcept;
+
+    // Non-copyable: a copy would share the same sqlite3* and the same
+    // prepared-statement cache, and both would finalize the connection.
+    KnowledgeStore(const KnowledgeStore&) = delete;
+    KnowledgeStore& operator=(const KnowledgeStore&) = delete;
+
     bool open(const std::string& db_path);
     void close();
 
@@ -99,6 +110,10 @@ public:
 
     // Check if database is open
     bool is_open() const;
+
+    // True when this connection successfully probed FTS5's trigram tokenizer
+    // and the corresponding search indexes were created.
+    bool supports_fts_trigram() const { return supports_fts_trigram_; }
 
     // ---- deterministic fault injection (regression-test hook) ----
     //
@@ -219,6 +234,7 @@ private:
     // Set true by a query() that failed, false by one that succeeded (even
     // with zero rows). See last_query_failed().
     bool last_query_failed_ = false;
+    bool supports_fts_trigram_ = false;
 
     // Initialize schema
     bool init_schema();

@@ -41,6 +41,48 @@ KnowledgeStore::~KnowledgeStore() {
     close();
 }
 
+// Move: take the connection and the prepared-statement cache; leave the
+// source closed so its destructor has nothing to finalize.
+KnowledgeStore::KnowledgeStore(KnowledgeStore&& other) noexcept
+    : db_(other.db_),
+      error_(std::move(other.error_)),
+      stmt_cache_(std::move(other.stmt_cache_)),
+      tx_names_(std::move(other.tx_names_)),
+      fault_substring_(std::move(other.fault_substring_)),
+      fault_rc_(other.fault_rc_),
+      fault_hits_(other.fault_hits_),
+    last_query_failed_(other.last_query_failed_),
+    supports_fts_trigram_(other.supports_fts_trigram_) {
+    other.db_ = nullptr;
+    other.error_.clear();
+    other.fault_rc_ = SQLITE_OK;
+    other.fault_hits_ = 0;
+    other.last_query_failed_ = false;
+    other.supports_fts_trigram_ = false;
+}
+
+KnowledgeStore& KnowledgeStore::operator=(KnowledgeStore&& other) noexcept {
+    if (this != &other) {
+        close(); // release whatever this store already holds
+        db_ = other.db_;
+        error_ = std::move(other.error_);
+        stmt_cache_ = std::move(other.stmt_cache_);
+        tx_names_ = std::move(other.tx_names_);
+        fault_substring_ = std::move(other.fault_substring_);
+        fault_rc_ = other.fault_rc_;
+        fault_hits_ = other.fault_hits_;
+        last_query_failed_ = other.last_query_failed_;
+        supports_fts_trigram_ = other.supports_fts_trigram_;
+        other.db_ = nullptr;
+        other.error_.clear();
+        other.fault_rc_ = SQLITE_OK;
+        other.fault_hits_ = 0;
+        other.last_query_failed_ = false;
+        other.supports_fts_trigram_ = false;
+    }
+    return *this;
+}
+
 bool KnowledgeStore::open(const std::string& db_path) {
     PERF_SCOPE("knowledge_store.open");
     PERF_COUNTER("knowledge_store.open.calls");
@@ -70,7 +112,18 @@ bool KnowledgeStore::open(const std::string& db_path) {
         close();
         return false;
     }
-    
+
+    // Performance pragmas (safe to ignore on failure — they tune, not protect):
+    // synchronous=NORMAL is the recommended setting under WAL (durability is
+    // still guaranteed by SQLite; only a power-loss tail can be lost), and
+    // temp_store=MEMORY keeps sorter/temp pages off disk during the batched
+    // writes of the parallel scan. Unlike the three above, a failure here is
+    // not a broken contract, so the open still succeeds and the result is
+    // deliberately discarded (the statement is checked, not ignored: a failed
+    // PRAGMA leaves the connection at its default, which is still correct).
+    (void)execute("PRAGMA synchronous=NORMAL;");
+    (void)execute("PRAGMA temp_store=MEMORY;");
+
     return init_schema();
 }
 
@@ -83,6 +136,7 @@ void KnowledgeStore::close() {
         // A never-committed transaction cannot outlive its connection, and a
         // fault must never leak from one opened database into the next.
         tx_names_.clear();
+        supports_fts_trigram_ = false;
         clear_sql_fault();
         sqlite3_close(db_);
         db_ = nullptr;
@@ -530,6 +584,14 @@ bool KnowledgeStore::is_open() const {
 }
 
 bool KnowledgeStore::init_schema() {
+    // FTS5's trigram tokenizer is optional in system SQLite builds. Probe the
+    // exact tokenizer, not only SQLITE_ENABLE_FTS5, and retain the LIKE path
+    // when it is unavailable.
+    supports_fts_trigram_ = statement_ok(
+        execute("CREATE VIRTUAL TABLE temp._ai_tools_fts_probe USING fts5(value, tokenize='trigram');"));
+    if (supports_fts_trigram_)
+        (void)execute("DROP TABLE temp._ai_tools_fts_probe;");
+
     // DB-01: opening a store means bringing it to a known schema. A failure
     // halfway through used to be survivable: the statements were unchecked, so
     // an open() could report success on a half-migrated or half-created
@@ -970,6 +1032,47 @@ bool KnowledgeStore::init_schema() {
     // lead with file_id, so the covering index mirrors that access shape.
     schema_tx.exec("CREATE INDEX IF NOT EXISTS idx_symbol_summaries_file ON symbol_summaries(file_id)");
     schema_tx.exec("CREATE INDEX IF NOT EXISTS idx_symbol_summaries_lookup ON symbol_summaries(file_id, symbol_key, symbol_type, body_hash)");
+
+    if (supports_fts_trigram_) {
+        const auto files_fts_before = query(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'files_fts'");
+        const auto symbols_fts_before = query(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'symbols_fts'");
+
+        schema_tx.exec("CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5("
+                       "path, content='files', content_rowid='file_id', tokenize='trigram')");
+        schema_tx.exec("CREATE VIRTUAL TABLE IF NOT EXISTS symbols_fts USING fts5("
+                       "name, qualified_name, symbol_type UNINDEXED, content='symbols', "
+                       "content_rowid='symbol_id', tokenize='trigram')");
+
+        schema_tx.exec("CREATE TRIGGER IF NOT EXISTS files_fts_insert AFTER INSERT ON files BEGIN "
+                       "INSERT INTO files_fts(rowid, path) VALUES (new.file_id, new.path); END");
+        schema_tx.exec("CREATE TRIGGER IF NOT EXISTS files_fts_update AFTER UPDATE OF path ON files BEGIN "
+                       "INSERT INTO files_fts(files_fts, rowid, path) VALUES ('delete', old.file_id, old.path); "
+                       "INSERT INTO files_fts(rowid, path) VALUES (new.file_id, new.path); END");
+        schema_tx.exec("CREATE TRIGGER IF NOT EXISTS files_fts_delete AFTER DELETE ON files BEGIN "
+                       "INSERT INTO files_fts(files_fts, rowid, path) VALUES ('delete', old.file_id, old.path); END");
+
+        schema_tx.exec("CREATE TRIGGER IF NOT EXISTS symbols_fts_insert AFTER INSERT ON symbols BEGIN "
+                       "INSERT INTO symbols_fts(rowid, name, qualified_name, symbol_type) "
+                       "VALUES (new.symbol_id, new.name, new.qualified_name, new.symbol_type); END");
+        schema_tx.exec("CREATE TRIGGER IF NOT EXISTS symbols_fts_update AFTER UPDATE OF name, qualified_name ON symbols BEGIN "
+                       "INSERT INTO symbols_fts(symbols_fts, rowid, name, qualified_name, symbol_type) "
+                       "VALUES ('delete', old.symbol_id, old.name, old.qualified_name, old.symbol_type); "
+                       "INSERT INTO symbols_fts(rowid, name, qualified_name, symbol_type) "
+                       "VALUES (new.symbol_id, new.name, new.qualified_name, new.symbol_type); END");
+        schema_tx.exec("CREATE TRIGGER IF NOT EXISTS symbols_fts_delete AFTER DELETE ON symbols BEGIN "
+                       "INSERT INTO symbols_fts(symbols_fts, rowid, name, qualified_name, symbol_type) "
+                       "VALUES ('delete', old.symbol_id, old.name, old.qualified_name, old.symbol_type); END");
+
+        // Backfill only when each virtual table is first created. Rebuilding
+        // an existing trigram index on every open would dominate startup for
+        // large repositories; triggers maintain it from this point forward.
+        if (files_fts_before.empty())
+            schema_tx.exec("INSERT INTO files_fts(files_fts) VALUES ('rebuild')");
+        if (symbols_fts_before.empty())
+            schema_tx.exec("INSERT INTO symbols_fts(symbols_fts) VALUES ('rebuild')");
+    }
 
     // Success is a COMMITTED success: an unverified 'return true' at the end of
     // a half-failed bootstrap is the exact failure mode DB-01 exists to remove.

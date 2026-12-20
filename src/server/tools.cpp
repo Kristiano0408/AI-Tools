@@ -257,9 +257,13 @@ std::string call_tool(const std::string& tool_name, const json& arguments) {
         if (!problem.empty()) return tool_error(problem);
     }
 
-    // Per-repository store: resolved from repo_id or a path argument
-    knowledge_store::KnowledgeStore store;
-    std::string repo_id = resolve_repo(effective, store);
+    // Per-repository store: resolved from repo_id or a path argument. The
+    // resolved store is the cached connection (repository::cached_repo_store),
+    // so no per-call sqlite3_open + PRAGMA bootstrap happens here anymore.
+    knowledge_store::KnowledgeStore fallback_store;
+    knowledge_store::KnowledgeStore* resolved_store = nullptr;
+    std::string repo_id = resolve_repo(effective, resolved_store);
+    knowledge_store::KnowledgeStore& store = resolved_store ? *resolved_store : fallback_store;
 
     repository::RepoInfo repo;
     if (!repo_id.empty()) {

@@ -61,3 +61,40 @@ jobs:
       - name: Run Tests
         run: |
           cd build && ./run_tests
+
+      - name: Report SQLite FTS5 / trigram capability
+        # Non-fatal: the engine probes FTS5 trigram support at runtime and falls
+        # back to LIKE, so a missing trigram build degrades rather than fails.
+        # This step makes the capability visible in CI logs instead of silent.
+        run: |
+          cat > /tmp/fts_probe.cpp <<'EOF'
+          #include <sqlite3.h>
+          #include <cstdio>
+          int main() {
+              sqlite3* db = nullptr;
+              if (sqlite3_open(":memory:", &db) != SQLITE_OK) { std::printf("open failed\n"); return 1; }
+              sqlite3_exec(db, "CREATE VIRTUAL TABLE t USING fts5(x, tokenize='trigram')", nullptr, nullptr, nullptr);
+              const char* err = nullptr;
+              sqlite3_exec(db, "INSERT INTO t VALUES ('abc')", nullptr, nullptr, &err);
+              std::printf("fts5_trigram=%s\n", err ? "no" : "yes");
+              sqlite3_close(db);
+              return 0;
+          }
+          EOF
+          if pkg-config --exists sqlite3; then
+            PKGS=$(pkg-config --cflags --libs sqlite3)
+          else
+            PKGS="-lsqlite3"
+          fi
+          $CXX /tmp/fts_probe.cpp $PKGS -o /tmp/fts_probe && /tmp/fts_probe || echo "fts5_trigram=unknown (probe failed)"
+
+      - name: Configure CMake (-Werror)
+        run: |
+          cmake -B build-werror \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DAI_TOOLS_DEBUG=OFF \
+            -DCMAKE_CXX_FLAGS="-Werror"
+
+      - name: Build (-Werror)
+        run: |
+          cmake --build build-werror -j$(nproc 2>/dev/null || sysctl -n hw.ncpu)

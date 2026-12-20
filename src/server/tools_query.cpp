@@ -14,6 +14,7 @@
 #include "utils/file_utils.h"
 #include "utils/path_utils.h"
 #include "utils/perf_metrics.h"
+#include "utils/worker_pool.h"
 
 #include <cstdlib>
 #include <filesystem>
@@ -161,14 +162,39 @@ std::string handle_repository_search(const ToolContext& ctx) {
         // attributable instead of looking like one merged index.
         auto target_ids = search_target_repos(results);
         results["repositories_searched"] = static_cast<int>(target_ids.size());
-        for (const auto& rid : target_ids) {
+
+        // Parallel fan-out: the registry lookups stay serial (one shared
+        // connection), then each repository is searched on its OWN cached
+        // connection in a worker slot. SQLite is single-threaded per
+        // connection, and every worker touches a different one, so the
+        // queries never share a connection. Results land in per-slot vectors
+        // and are merged on the caller in registry order, so the answer is
+        // deterministic regardless of worker scheduling.
+        struct RepoSearchCtx {
+            std::vector<std::string> target_ids;
+            std::string query;
+            std::string scope;
+            std::string file_type;
+            std::string symbol_type;
+            std::vector<std::vector<json>> file_slots;
+            std::vector<std::vector<std::string>> symbol_slots;
+        };
+        RepoSearchCtx search_ctx;
+        search_ctx.target_ids = target_ids;
+        search_ctx.query = query;
+        search_ctx.scope = f_scope.value;
+        search_ctx.file_type = f_file_type.applied;
+        search_ctx.symbol_type = f_symbol_type.applied;
+        search_ctx.file_slots.resize(target_ids.size());
+        search_ctx.symbol_slots.resize(target_ids.size());
+
+        auto search_one_repo = [](void* raw_ctx, int task_index) {
+            auto& c = *static_cast<RepoSearchCtx*>(raw_ctx);
+            const std::string& rid = c.target_ids[static_cast<size_t>(task_index)];
             repository::RepoInfo info = repository::lookup_repository(rid);
-            if (info.repo_id.empty()) continue;
-            // Cached connection: the cross-repository branch used to open a
-            // fresh store (sqlite3_open + PRAGMA bootstrap + schema check) for
-            // every registered repository, on every unscoped search call.
+            if (info.repo_id.empty()) return;
             knowledge_store::KnowledgeStore* cached = repository::cached_repo_store(info.root_path);
-            if (!cached) continue;
+            if (!cached) return;
             knowledge_store::KnowledgeStore& repo_store = *cached;
 
             // The same predicates as the single-repository branch, with the scope
@@ -176,38 +202,64 @@ std::string handle_repository_search(const ToolContext& ctx) {
             // "inside each repository searched", not one shared absolute prefix).
             std::string scope_error;
             bool scope_missing = false;
-            std::string scope_prefix = resolve_scope_filter(info, f_scope.value, scope_error, scope_missing);
-            if (scope_prefix.empty() && !scope_error.empty()) { scope_error.clear(); continue; }
-            if (scope_prefix.empty() && !f_scope.value.empty()) continue; // no such directory in this repository
-            if (!scope_prefix.empty()) f_scope.applied = scope_prefix;
+            std::string scope_prefix = resolve_scope_filter(info, c.scope, scope_error, scope_missing);
+            if (scope_prefix.empty() && !scope_error.empty()) return;
+            if (scope_prefix.empty() && !c.scope.empty()) return; // no such directory in this repository
 
-            const bool use_fts = text_search::can_use_trigram(repo_store, query);
+            const bool use_fts = text_search::can_use_trigram(repo_store, c.query);
             std::string sql;
             std::vector<std::string> params;
             if (use_fts) {
                 sql = "SELECT f.path, f.language, f.line_count FROM files_fts "
                       "JOIN files f ON f.file_id = files_fts.rowid WHERE files_fts MATCH ? "
                       "AND f.is_deleted = 0";
-                params = {text_search::literal_trigram_query(query)};
+                params = {text_search::literal_trigram_query(c.query)};
             } else {
                 sql = "SELECT f.path, f.language, f.line_count FROM files f "
                       "WHERE f.path LIKE ? AND f.is_deleted = 0";
-                params = {"%" + query + "%"};
+                params = {"%" + c.query + "%"};
             }
             if (!scope_prefix.empty()) { sql += " AND f.path LIKE ?"; params.push_back(scope_prefix + "%"); }
-            if (!f_file_type.applied.empty()) { sql += " AND f.file_type = ?"; params.push_back(f_file_type.applied); }
+            if (!c.file_type.empty()) { sql += " AND f.file_type = ?"; params.push_back(c.file_type); }
             sql += " LIMIT 200";
 
             auto files = repo_store.query(sql, params);
+            auto& file_out = c.file_slots[static_cast<size_t>(task_index)];
             for (const auto& f : files) {
-                results["files"].push_back({{"path", f[0]}, {"language", f[1]},
-                                            {"line_count", std::stoi(f[2])}, {"repo_id", rid}});
+                file_out.push_back({{"path", f[0]}, {"language", f[1]},
+                                    {"line_count", std::stoi(f[2])}, {"repo_id", rid}});
             }
 
             // LIMIT push-down mirrors the files cap above (Phase 3.2).
-            auto syms = symbol_index::search_symbols(repo_store, rid, query, f_symbol_type.applied,
-                                                     scope_prefix, f_file_type.applied, 200);
-            for (const auto& s : syms) results["symbols"].push_back(s);
+            c.symbol_slots[static_cast<size_t>(task_index)] =
+                symbol_index::search_symbols(repo_store, rid, c.query, c.symbol_type,
+                                             scope_prefix, c.file_type, 200);
+        };
+
+        if (target_ids.size() > 1) {
+            worker_pool::Pool pool;
+            pool.run(search_one_repo, &search_ctx, static_cast<int>(target_ids.size()));
+        } else if (target_ids.size() == 1) {
+            search_one_repo(&search_ctx, 0);
+        }
+
+        // Merge in registry order: deterministic regardless of scheduling.
+        for (size_t i = 0; i < target_ids.size(); ++i) {
+            for (auto& f : search_ctx.file_slots[i]) results["files"].push_back(f);
+            for (auto& s : search_ctx.symbol_slots[i]) results["symbols"].push_back(s);
+        }
+        // f_scope.applied: a scope that resolves against at least one searched
+        // repository is reported as applied (report_filters). The serial loop
+        // recorded the last repository that resolved it; any-resolution is the
+        // same information without re-resolving every root after the fan-out.
+        if (!f_scope.value.empty()) {
+            for (const auto& rid : target_ids) {
+                repository::RepoInfo info = repository::lookup_repository(rid);
+                std::string scope_error;
+                bool scope_missing = false;
+                std::string scope_prefix = resolve_scope_filter(info, f_scope.value, scope_error, scope_missing);
+                if (!scope_prefix.empty()) { f_scope.applied = scope_prefix; break; }
+            }
         }
     }
 

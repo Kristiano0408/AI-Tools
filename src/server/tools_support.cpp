@@ -42,7 +42,7 @@ std::string tool_error(const std::string& message) {
 // ---- repository resolution ----
 
 json& workspace_ambiguity_hints() {
-    static json hints = json::object();
+    thread_local json hints = json::object();
     return hints;
 }
 
@@ -572,7 +572,12 @@ int auto_index_limit() {
 }
 
 int coverage_gate_ttl_ms() {
-    constexpr int kDefaultTtl = 10000;
+    // 60s: the coverage gate walks the repository to re-verify the index. On
+    // large repos that walk (plus canonicalisation of every kept path) cost
+    // tens of seconds, and a 10s TTL made every query over that threshold pay
+    // it. 60s keeps staleness detection prompt while making the walk a
+    // once-a-minute cost instead of a once-per-query cost.
+    constexpr int kDefaultTtl = 60000;
     const char* raw = std::getenv("AI_TOOLS_COVERAGE_GATE_MS");
     if (!raw || !*raw) return kDefaultTtl;
     char* end = nullptr;

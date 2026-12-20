@@ -28,7 +28,14 @@ bool in_skipped_directory(const std::string& path) {
     return path.find("/build/") != std::string::npos ||
            path.find("/.git/") != std::string::npos ||
            path.find("/node_modules/") != std::string::npos ||
-           path.find("/third_party/") != std::string::npos;
+           path.find("/third_party/") != std::string::npos ||
+           // Python environment directories: a venv's site-packages can hold
+           // thousands of .py files that no parser owns as project knowledge,
+           // and walking + canonicalising them dominated every coverage gate
+           // on large repos (measured: 4172 venv .py vs 274 project .py).
+           path.find("/.venv/") != std::string::npos ||
+           path.find("/venv/") != std::string::npos ||
+           path.find("/.tox/") != std::string::npos;
 }
 
 // PAR-01: the answer comes from the parser's extension -> language table, not
@@ -341,16 +348,37 @@ void chunk_work_task(void* ctx, int index) {
 // from content that no longer exists. Runs inside the caller's transaction, so
 // a failing UPDATE poisons the whole reconciliation batch (DB-01); the count is
 // provisional because a poisoned scope never commits, so nothing is applied.
+constexpr size_t kReconciliationBatchSize = 400;
+
+std::string reconciliation_placeholders(size_t count) {
+    std::string placeholders;
+    for (size_t i = 0; i < count; ++i) placeholders += i == 0 ? "?" : ",?";
+    return placeholders;
+}
+
+std::vector<std::string> reconciliation_params(const std::string& repo_id,
+                                               const std::vector<std::string>& paths,
+                                               size_t begin, size_t end) {
+    std::vector<std::string> params;
+    params.reserve(1 + end - begin);
+    params.push_back(repo_id);
+    params.insert(params.end(), paths.begin() + static_cast<long>(begin),
+                  paths.begin() + static_cast<long>(end));
+    return params;
+}
+
 int mark_dependents_of_deleted(knowledge_store::KnowledgeStore& store,
                                knowledge_store::KnowledgeStore::Transaction& tx,
                                const std::string& repo_id,
                                const std::vector<std::string>& gone) {
     std::unordered_set<std::string> marked;
-    int marked_count = 0;
-    for (const std::string& path : gone) {
-        auto dependents = store.query(
-            "SELECT DISTINCT source_path FROM dependencies WHERE repo_id = ? AND target_path = ? AND dep_type != 'call'",
-            repo_id, path);
+    for (size_t base = 0; base < gone.size(); base += kReconciliationBatchSize) {
+        const size_t end = std::min(gone.size(), base + kReconciliationBatchSize);
+        const auto params = reconciliation_params(repo_id, gone, base, end);
+        const std::string sql =
+            "SELECT DISTINCT source_path, target_path FROM dependencies WHERE repo_id = ? "
+            "AND target_path IN (" + reconciliation_placeholders(end - base) + ") AND dep_type != 'call'";
+        auto dependents = store.query(sql, params);
         if (dependents.empty() && store.last_query_failed()) {
             // An empty result is ambiguous: nobody depended on the file, or the
             // read failed. For reconciliation the two are not interchangeable —
@@ -361,12 +389,21 @@ int mark_dependents_of_deleted(knowledge_store::KnowledgeStore& store,
             return -1;
         }
         for (const auto& dep : dependents) {
-            if (dep.empty() || dep[0] == path) continue;
-            if (!marked.insert(dep[0]).second) continue;
-            tx.exec("UPDATE files SET stale = 1 WHERE repo_id = ? AND path = ?", repo_id, dep[0]);
-            marked_count++;
+            if (dep.size() < 2 || dep[0] == dep[1]) continue;
+            marked.insert(dep[0]);
         }
     }
+
+    const std::vector<std::string> dependent_paths(marked.begin(), marked.end());
+    for (size_t base = 0; base < dependent_paths.size(); base += kReconciliationBatchSize) {
+        const size_t end = std::min(dependent_paths.size(), base + kReconciliationBatchSize);
+        const auto params = reconciliation_params(repo_id, dependent_paths, base, end);
+        tx.exec("UPDATE files SET stale = 1 WHERE repo_id = ? AND path IN (" +
+                    reconciliation_placeholders(end - base) + ")",
+                params);
+    }
+
+    const int marked_count = static_cast<int>(marked.size());
     PERF_VALUE("indexer.mark_dependents_of_deleted.stale", marked_count);
     return marked_count;
 }
@@ -423,29 +460,36 @@ ReconcileOutcome reconcile_deleted_files(knowledge_store::KnowledgeStore& store,
         return out;
     }
 
-    for (const std::string& path : gone) {
+    for (size_t base = 0; base < gone.size(); base += kReconciliationBatchSize) {
+        const size_t end = std::min(gone.size(), base + kReconciliationBatchSize);
+        const auto params = reconciliation_params(repo_id, gone, base, end);
+        const std::string filter = reconciliation_placeholders(end - base);
         tx.exec(
             "UPDATE files SET is_deleted = 1, stale = 0, last_indexed_at = datetime('now') "
-            "WHERE repo_id = ? AND path = ?",
-            repo_id, path);
+            "WHERE repo_id = ? AND path IN (" + filter + ")",
+            params);
         tx.exec(
             "DELETE FROM symbols WHERE file_id IN "
-            "(SELECT file_id FROM files WHERE repo_id = ? AND path = ?)",
-            repo_id, path);
+            "(SELECT file_id FROM files WHERE repo_id = ? AND path IN (" + filter + "))",
+            params);
         tx.exec(
             "UPDATE summaries SET is_valid = 0, invalidated_at = datetime('now') "
-            "WHERE file_id IN (SELECT file_id FROM files WHERE repo_id = ? AND path = ?)",
-            repo_id, path);
+            "WHERE file_id IN (SELECT file_id FROM files WHERE repo_id = ? AND path IN (" + filter + "))",
+            params);
         // SUM-01: the file's per-symbol summaries are derived knowledge too —
         // a tombstoned file must not leave readable summaries of symbols that
         // no longer exist.
         tx.exec(
             "UPDATE symbol_summaries SET is_valid = 0, invalidated_at = datetime('now') "
-            "WHERE file_id IN (SELECT file_id FROM files WHERE repo_id = ? AND path = ?)",
-            repo_id, path);
+            "WHERE file_id IN (SELECT file_id FROM files WHERE repo_id = ? AND path IN (" + filter + "))",
+            params);
+        std::vector<std::string> dependency_params = params;
+        dependency_params.insert(dependency_params.end(), gone.begin() + static_cast<long>(base),
+                                 gone.begin() + static_cast<long>(end));
         tx.exec(
-            "DELETE FROM dependencies WHERE repo_id = ? AND (source_path = ? OR target_path = ?)",
-            repo_id, path, path);
+            "DELETE FROM dependencies WHERE repo_id = ? AND (source_path IN (" + filter + ") "
+            "OR target_path IN (" + filter + "))",
+            dependency_params);
     }
 
     if (!tx.commit()) {

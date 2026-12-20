@@ -3,6 +3,7 @@
 #include <sqlite3.h>
 #include <concepts>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <unordered_dense.h>
 #include <string>
@@ -45,6 +46,14 @@ public:
     KnowledgeStore(const KnowledgeStore&) = delete;
     KnowledgeStore& operator=(const KnowledgeStore&) = delete;
 
+    // Thread safety: the MCP server may run several tool calls at once
+    // (server dispatch), and the cached connections (repository::cached_*)
+    // are shared by those calls. Every statement goes through execute_list()
+    // or query_list(), which take the store's recursive mutex for the whole
+    // prepare/bind/step/reset cycle, so one connection is safe for
+    // concurrent readers and writers. The mutex is recursive so a
+    // Transaction (including nested savepoint transactions) can hold it
+    // across BEGIN..COMMIT while calling execute()/query() on the same thread.
     bool open(const std::string& db_path);
     void close();
 
@@ -156,6 +165,10 @@ public:
     }
 
     class Transaction {
+        // The scope holds the store mutex across BEGIN..COMMIT (see the
+        // constructor): concurrent statements on the same connection wait.
+        friend class KnowledgeStore;
+
     public:
         // Begins the scope immediately; explicit failure (begin_failed() +
         // error()) instead of throwing from a constructor.
@@ -209,6 +222,10 @@ public:
 
     private:
         KnowledgeStore& store_;
+        // Holds store_.mutex_ from BEGIN..COMMIT (or released immediately if
+        // BEGIN/SAVEPOINT fails), so concurrent callers wait while the same
+        // thread may re-enter for statements and nested savepoints.
+        std::unique_lock<std::recursive_mutex> lock_;
         bool open_ = false;
         bool poisoned_ = false;
         bool begin_failed_ = false;
@@ -219,6 +236,13 @@ private:
     sqlite3* db_ = nullptr;
     std::string error_;
     ankerl::unordered_dense::map<std::string, sqlite3_stmt*> stmt_cache_;
+
+    // Serializes every statement on this connection (see the class comment).
+    // WAL + busy_timeout let concurrent connections coexist; this recursive
+    // mutex keeps ONE connection safe when the server dispatches tool calls in
+    // parallel, while allowing a Transaction (and nested savepoint scopes) to
+    // run statements on the owning thread without self-deadlocking.
+    mutable std::recursive_mutex mutex_;
 
     // One entry per open transaction level: the BEGIN level has an empty name
     // (the outermost transaction has one identity, COMMIT/ROLLBACK address it

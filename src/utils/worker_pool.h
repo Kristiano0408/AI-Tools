@@ -55,4 +55,42 @@ private:
     int workers_ = 0;
 };
 
+// A persistent worker pool for the MCP server's request dispatch. Unlike
+// Pool (batch-and-join: run() publishes N tasks and waits for all), a
+// ServerPool accepts one request at a time and returns immediately; tasks
+// run concurrently and may finish in any order. Call wait_for_batch() to
+// wait until all currently queued/running tasks finish (e.g. on initialize
+// or shutdown). Destruction drains any remaining queued tasks before joining.
+//
+// AI_TOOLS_SERVER_WORKERS overrides the pool size; 0 or 1 disables
+// parallelism and makes submit() execute the task inline on the caller.
+// The default on multi-core hosts is min(4, max(2, hardware_concurrency()/2)).
+class ServerPool {
+public:
+    explicit ServerPool(int requested_size = 0);
+    ~ServerPool();
+
+    ServerPool(const ServerPool&) = delete;
+    ServerPool& operator=(const ServerPool&) = delete;
+
+    // True when worker threads exist and tasks actually run in parallel.
+    bool parallel() const { return workers_ > 0; }
+
+    int workers() const { return workers_; }
+
+    // Queues task_fn(ctx, slot_index) on the pool and returns immediately
+    // (or runs inline when workers_ == 0). Never throws.
+    void submit(TaskFn task_fn, void* ctx, int slot_index);
+
+    // Blocks until every task submitted so far has completed (returns at once
+    // when workers_ == 0 or nothing is in flight). Never throws.
+    void wait_for_batch();
+
+private:
+    struct Impl;
+    Impl* impl_ = nullptr; // null when workers_ == 0 (inline path)
+    int workers_ = 0;
+};
+
 } // namespace worker_pool
+

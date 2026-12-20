@@ -204,7 +204,11 @@ knowledge_store::KnowledgeStore& registry_store() {
     if (knowledge_store::KnowledgeStore* registry = open_cached(path)) return *registry;
 
     // A failed open leaves the fallback closed; callers check is_open() and
-    // degrade exactly as a failed registry open used to.
+    // degrade exactly as a failed registry open used to. The fallback is
+    // created under the cache mutex: parallel tool dispatch can reach this
+    // path from several workers at once, and two threads racing on the
+    // function-local static would each construct one (UB on the guard).
+    std::lock_guard<std::mutex> guard(cache_mutex());
     static knowledge_store::KnowledgeStore unavailable_registry;
     return unavailable_registry;
 }

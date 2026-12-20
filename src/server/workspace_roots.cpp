@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -70,6 +71,13 @@ std::string root_uri_to_path(const std::string& uri) {
 namespace {
 
 // Canonical absolute directories in the order announced by the client.
+// Guarded by roots_mutex() because the main thread may update roots on
+// initialize/roots-list response while worker threads read them.
+std::mutex& roots_mutex() {
+    static std::mutex m;
+    return m;
+}
+
 std::vector<std::string>& roots_ref() {
     static std::vector<std::string> roots;
     return roots;
@@ -78,35 +86,47 @@ std::vector<std::string>& roots_ref() {
 } // namespace
 
 void set_from_roots_array(const json& roots_array) {
-    auto& roots = roots_ref();
-    roots.clear();
-    if (!roots_array.is_array()) return;
-    for (const auto& entry : roots_array) {
-        if (!entry.is_object() || !entry.contains("uri") || !entry["uri"].is_string())
-            continue;
-        std::string path = root_uri_to_path(entry["uri"].get<std::string>());
-        if (path.empty()) continue;
-        if (std::find(roots.begin(), roots.end(), path) == roots.end())
-            roots.push_back(path);
+    std::vector<std::string> next;
+    if (roots_array.is_array()) {
+        for (const auto& entry : roots_array) {
+            if (!entry.is_object() || !entry.contains("uri") || !entry["uri"].is_string())
+                continue;
+            std::string path = root_uri_to_path(entry["uri"].get<std::string>());
+            if (path.empty()) continue;
+            if (std::find(next.begin(), next.end(), path) == next.end())
+                next.push_back(std::move(path));
+        }
     }
+    std::lock_guard<std::mutex> guard(roots_mutex());
+    roots_ref().swap(next);
 }
 
-void clear() { roots_ref().clear(); }
+void clear() {
+    std::lock_guard<std::mutex> guard(roots_mutex());
+    roots_ref().clear();
+}
 
-const std::vector<std::string>& roots() { return roots_ref(); }
+std::vector<std::string> roots() {
+    std::lock_guard<std::mutex> guard(roots_mutex());
+    return roots_ref();
+}
 
-bool empty() { return roots_ref().empty(); }
+bool empty() {
+    std::lock_guard<std::mutex> guard(roots_mutex());
+    return roots_ref().empty();
+}
 
 std::vector<std::string> workspace_matching_repos() {
+    const std::vector<std::string> current_roots = roots();
     std::vector<std::string> matches;
-    if (roots_ref().empty()) return matches;
+    if (current_roots.empty()) return matches;
 
     knowledge_store::KnowledgeStore registry;
     if (!registry.open(repository::registry_db_path())) return matches;
 
     for (const auto& row : registry.query("SELECT repo_id, root_path FROM repositories ORDER BY updated_at")) {
         if (row.size() < 2 || row[0].empty()) continue;
-        for (const auto& wr : roots_ref()) {
+        for (const auto& wr : current_roots) {
             // Match either direction: the client opened a folder inside the
             // repository, or a repository inside the announced folder.
             if (path_utils::is_within_repository(wr, row[1]) ||

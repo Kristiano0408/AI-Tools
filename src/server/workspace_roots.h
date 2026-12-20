@@ -24,8 +24,9 @@ void set_from_roots_array(const json& roots_array);
 // Drop all roots (new session / disconnected client).
 void clear();
 
-// Canonical absolute directories announced by the client (possibly empty).
-const std::vector<std::string>& roots();
+// Canonical absolute directories announced by the client (snapshot copy,
+// safe to call concurrently from request worker threads).
+std::vector<std::string> roots();
 bool empty();
 
 // Registered repositories matching the workspace roots: a repository

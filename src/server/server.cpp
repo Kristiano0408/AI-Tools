@@ -4,10 +4,14 @@
 #include "server/tools.h"
 #include "server/workspace_roots.h"
 #include "utils/perf_metrics.h"
+#include "utils/worker_pool.h"
 #include <deque>
 #include <iostream>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_set>
+#include <vector>
 #include <nlohmann/json.hpp>
 
 using namespace nlohmann;
@@ -64,6 +68,49 @@ void queue_roots_list_request() {
     pending_requests().push_back(req.dump());
 }
 
+// ---- parallel request dispatch ----
+//
+// The stdio reader stays on the main thread and dispatches every concurrent-
+// safe request carrying an id (tools/call, resources/*, prompts/*) to
+// worker_pool::ServerPool without blocking. Each worker executes the request
+// and writes its JSON-RPC response immediately under stdout_mutex, so fast
+// requests finish without waiting behind slow ones (no head-of-line blocking;
+// JSON-RPC 2.0 pairs responses by id).
+//
+// Session/control messages (initialize, ping, tools/list, notifications, and
+// client answers to our roots/list poll) stay inline on the main thread so
+// the roots session state (pending_requests/pending_roots_ids/
+// next_roots_list_id) is only touched there. `initialize` drains in-flight
+// requests before resetting session state.
+//
+// AI_TOOLS_SERVER_WORKERS sets the pool size (default min(4,
+// max(2, hardware_concurrency/2)) on multi-core hosts; 0 or 1 runs inline).
+struct PendingCall {
+    std::string request;
+};
+
+std::mutex& stdout_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+// Writes one JSON-RPC response line to stdout under stdout_mutex (safe to call
+// concurrently from worker threads).
+void write_response_line(const std::string& response) {
+    if (response.empty()) return;
+    std::lock_guard<std::mutex> guard(stdout_mutex());
+    std::cout << response << "\n" << std::flush;
+}
+
+// Worker task: owns the PendingCall payload, runs handle_request() (which
+// routes tools/call to handle_tool_call), and writes the response immediately
+// under stdout_mutex.
+void dispatch_task(void* ctx, int /*slot_index*/) {
+    std::unique_ptr<PendingCall> call(static_cast<PendingCall*>(ctx));
+    std::string response = handle_request(call->request);
+    write_response_line(response);
+}
+
 } // namespace
 
 std::string next_pending_request() {
@@ -76,6 +123,51 @@ std::string next_pending_request() {
 
 void init() {
     // Initialize global state
+}
+
+// Definition of the tools/call branch (declared in server.h): validation,
+// tool execution and the structuredContent post-processing. Throws on
+// malformed input; both callers catch.
+std::string handle_tool_call(const json& req, const json& id) {
+    if (!req.contains("params") || !req["params"].contains("name")) {
+        return make_error(-32602, "Invalid params: missing tool name", id).dump();
+    }
+    std::string tool_name = req["params"]["name"].get<std::string>();
+    json arguments = req["params"].contains("arguments") ? req["params"]["arguments"] : json::object();
+
+    std::string tool_output = tools::call_tool(tool_name, arguments);
+
+    // tools::call_tool returns a full MCP tools/call result payload
+    json result = json::parse(tool_output);
+    // Add structuredContent so clients can consume the JSON payload
+    // directly. To keep the payload on the wire exactly once, bulky
+    // data fields (the file body in `content`) live only in
+    // structuredContent: the text block carries the metadata plus a
+    // `<field>_omitted` marker, not a second copy of the body.
+    if (!result.value("isError", false) && result.contains("content") &&
+        result["content"].is_array() && !result["content"].empty() &&
+        result["content"][0].value("type", "") == "text") {
+        try {
+            json payload = json::parse(result["content"][0]["text"].get<std::string>());
+            if (payload.is_object()) {
+                result["structuredContent"] = payload;
+                // Bulk fields travel once, in structuredContent only.
+                static const std::vector<std::string> kBulkFields = {"content"};
+                bool trimmed = false;
+                for (const auto& field : kBulkFields) {
+                    if (payload.contains(field)) {
+                        payload.erase(field);
+                        payload[field + "_omitted"] = true;
+                        trimmed = true;
+                    }
+                }
+                if (trimmed) result["content"][0]["text"] = payload.dump();
+            }
+        } catch (...) {
+            // Non-JSON tool payloads keep only the text content block.
+        }
+    }
+    return make_result(result, id).dump();
 }
 
 std::string handle_request(const std::string& request) {
@@ -171,45 +263,7 @@ std::string handle_request(const std::string& request) {
         }
 
         if (method == "tools/call") {
-            if (!req.contains("params") || !req["params"].contains("name")) {
-                return make_error(-32602, "Invalid params: missing tool name", id).dump();
-            }
-            std::string tool_name = req["params"]["name"].get<std::string>();
-            json arguments = req["params"].contains("arguments") ? req["params"]["arguments"] : json::object();
-
-            std::string tool_output = tools::call_tool(tool_name, arguments);
-
-            // tools::call_tool returns a full MCP tools/call result payload
-            json result = json::parse(tool_output);
-            // Add structuredContent so clients can consume the JSON payload
-            // directly. To keep the payload on the wire exactly once, bulky
-            // data fields (the file body in `content`) live only in
-            // structuredContent: the text block carries the metadata plus a
-            // `<field>_omitted` marker, not a second copy of the body.
-            if (!result.value("isError", false) && result.contains("content") &&
-                result["content"].is_array() && !result["content"].empty() &&
-                result["content"][0].value("type", "") == "text") {
-                try {
-                    json payload = json::parse(result["content"][0]["text"].get<std::string>());
-                    if (payload.is_object()) {
-                        result["structuredContent"] = payload;
-                        // Bulk fields travel once, in structuredContent only.
-                        static const std::vector<std::string> kBulkFields = {"content"};
-                        bool trimmed = false;
-                        for (const auto& field : kBulkFields) {
-                            if (payload.contains(field)) {
-                                payload.erase(field);
-                                payload[field + "_omitted"] = true;
-                                trimmed = true;
-                            }
-                        }
-                        if (trimmed) result["content"][0]["text"] = payload.dump();
-                    }
-                } catch (...) {
-                    // Non-JSON tool payloads keep only the text content block.
-                }
-            }
-            return make_result(result, id).dump();
+            return handle_tool_call(req, id);
         }
 
         // ---- MCP Resources interface ----
@@ -276,55 +330,107 @@ std::string handle_request(const std::string& request) {
     }
 }
 
+// True when the message is a request carrying an id that does not touch the
+// main-thread roots session state and can therefore run concurrently on the
+// worker pool. Notifications (no id) and session/control methods stay inline.
+bool is_dispatchable_request(const json& req) {
+    if (!req.contains("id") || !req.contains("method") || !req["method"].is_string())
+        return false;
+    const std::string& method = req["method"].get_ref<const std::string&>();
+    return method == "tools/call" ||
+           method == "resources/list" ||
+           method == "resources/templates/list" ||
+           method == "resources/read" ||
+           method == "resources/subscribe" ||
+           method == "prompts/list" ||
+           method == "prompts/get";
+}
+
+// Writes one main-thread response line to stdout under stdout_mutex, then
+// flushes any server->client requests generated while handling the message
+// (e.g. the roots/list poll) right after it.
+void write_response(const std::string& response) {
+    std::lock_guard<std::mutex> guard(stdout_mutex());
+    if (!response.empty()) {
+        std::cout << response << "\n" << std::flush;
+    }
+    while (true) {
+        std::string pending = next_pending_request();
+        if (pending.empty()) break;
+        std::cout << pending << "\n" << std::flush;
+    }
+}
+
+// Reads one framed message from stdin (newline-delimited JSON-RPC, or
+// LSP-style Content-Length framing). Returns false at end of input.
+bool read_message(std::string& out) {
+    std::string line;
+    if (!std::getline(std::cin, line)) return false;
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+
+    if (line.empty()) return read_message(out); // blank line: skip
+
+    if (line.rfind("Content-Length:", 0) == 0) {
+        // LSP-style framing: read headers until blank line, then body
+        int length = 0;
+        try { length = std::stoi(line.substr(15)); } catch (...) { return read_message(out); }
+        std::string header;
+        while (std::getline(std::cin, header)) {
+            if (!header.empty() && header.back() == '\r') header.pop_back();
+            if (header.empty()) break;
+            if (header.rfind("Content-Length:", 0) == 0) {
+                try { length = std::stoi(header.substr(15)); } catch (...) {}
+            }
+        }
+        out.assign(static_cast<size_t>(length), '\0');
+        std::cin.read(&out[0], length);
+        return true;
+    }
+
+    out = line;
+    return true;
+}
+
 void run() {
     // MCP stdio transport: newline-delimited JSON-RPC messages.
     // (Content-Length framing is also accepted for LSP-style clients.)
+    //
+    // Full non-blocking multithreaded dispatch: the reader thread never waits
+    // for tools/call, resources/*, or prompts/* requests. Each is handed to
+    // worker_pool::ServerPool immediately and writes its JSON-RPC response
+    // under stdout_mutex as soon as it completes (no head-of-line blocking;
+    // JSON-RPC 2.0 pairs responses by id). Session/control messages stay
+    // inline on the main thread; initialize drains in-flight work before
+    // resetting session state, and EOF drains all in-flight responses before
+    // exiting.
     init();
+
+    worker_pool::ServerPool pool;
 
     // MCP clients are not guaranteed to send notifications/initialized;
     // treat the server as ready immediately.
-    std::string line;
-    while (std::getline(std::cin, line)) {
-        // Strip trailing CR (Windows line endings)
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-
-        if (line.empty()) continue;
-
-        std::string response;
-
-        if (line.rfind("Content-Length:", 0) == 0) {
-            // LSP-style framing: read headers until blank line, then body
-            int length = 0;
-            try { length = std::stoi(line.substr(15)); } catch (...) { continue; }
-            std::string header;
-            while (std::getline(std::cin, header)) {
-                if (!header.empty() && header.back() == '\r') header.pop_back();
-                if (header.empty()) break;
-                if (header.rfind("Content-Length:", 0) == 0) {
-                    try { length = std::stoi(header.substr(15)); } catch (...) {}
-                }
+    std::string message;
+    while (read_message(message)) {
+        json parsed = json::parse(message, nullptr, false);
+        if (!parsed.is_discarded()) {
+            if (is_dispatchable_request(parsed)) {
+                auto call = std::make_unique<PendingCall>(PendingCall{std::move(message)});
+                pool.submit(dispatch_task, call.release(), 0);
+                continue;
             }
-            std::string body(static_cast<size_t>(length), '\0');
-            std::cin.read(&body[0], length);
-            response = handle_request(body);
-        } else {
-            response = handle_request(line);
+            if (parsed.contains("method") && parsed["method"].is_string() &&
+                parsed["method"].get_ref<const std::string&>() == "initialize") {
+                // Drain in-flight work before resetting session roots/state.
+                pool.wait_for_batch();
+            }
         }
 
-        if (!response.empty()) {
-            // Newline-delimited JSON (MCP stdio)
-            std::cout << response << "\n" << std::flush;
-        }
-
-        // Flush any server->client requests generated while handling the
-        // message (e.g. the roots/list poll). Written after the response so
-        // the client sees request/reply pairs in order on one connection.
-        while (true) {
-            std::string pending = next_pending_request();
-            if (pending.empty()) break;
-            std::cout << pending << "\n" << std::flush;
-        }
+        std::string response = handle_request(message);
+        write_response(response);
     }
+
+    // Drain all in-flight requests before exiting so no responses are dropped.
+    pool.wait_for_batch();
 }
 
 }

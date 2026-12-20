@@ -1,5 +1,6 @@
 #include "knowledge_store.h"
 #include "../utils/perf_metrics.h"
+#include <atomic>
 #include <iostream>
 #include <sstream>
 #include <iomanip>
@@ -154,8 +155,8 @@ void KnowledgeStore::close() {
 // own rollback boundary inside the enclosing transaction, so a failing inner
 // unit is cancelled without discarding or committing the outer one.
 std::string KnowledgeStore::next_savepoint_name() {
-    static int counter = 0;
-    return "ai_tools_tx_" + std::to_string(++counter);
+    static std::atomic<int> counter{0};
+    return "ai_tools_tx_" + std::to_string(counter.fetch_add(1, std::memory_order_relaxed) + 1);
 }
 
 int KnowledgeStore::tx_begin(const char* name) {
@@ -263,7 +264,11 @@ bool KnowledgeStore::consume_sql_fault(const std::string& sql) {
 // ---- Transaction (DB-01) ----
 
 KnowledgeStore::Transaction::Transaction(KnowledgeStore& store, const char* name)
-    : store_(store) {
+    : store_(store), lock_(store.mutex_) {
+    // The scope holds the store's recursive mutex across BEGIN..COMMIT:
+    // concurrent statements on the same connection (parallel tool dispatch)
+    // wait instead of interleaving with this scope's writes, while this
+    // thread can re-enter for statements and nested savepoint scopes.
     int rc = store_.tx_begin(name);
     if (rc == SQLITE_OK) {
         open_ = true;
@@ -273,13 +278,16 @@ KnowledgeStore::Transaction::Transaction(KnowledgeStore& store, const char* name
     error_ = store_.get_error();
     if (error_.empty()) error_ = "cannot start transaction";
     std::cerr << "ai-tools: cannot start transaction: " << error_ << "\n";
+    lock_.unlock();
 }
 
 KnowledgeStore::Transaction::~Transaction() {
     // The safety net this class exists for: a scope left without commit —
     // whether by an early return, a failure path, or a plain fallthrough —
     // cancels its writes instead of leaving them open on the connection, where
-    // the next unrelated write would silently join them.
+    // the next unrelated write would silently join them. lock_ is released
+    // automatically afterward (only if still owned, so a failed BEGIN never
+    // double-unlocks).
     if (open_) rollback();
 }
 
@@ -319,6 +327,10 @@ int KnowledgeStore::bind_params(sqlite3_stmt* stmt, const ParamList& params) {
 }
 
 int KnowledgeStore::execute_list(const std::string& sql, const ParamList& params) {
+    // The whole prepare/bind/step/reset cycle runs under the store's recursive
+    // mutex: one connection stays safe when the server dispatches tool calls
+    // in parallel, and a Transaction on the same thread may re-enter.
+    std::lock_guard<std::recursive_mutex> guard(mutex_);
     if (!db_) return SQLITE_ERROR;
 
 #ifdef AI_TOOLS_DEBUG
@@ -441,6 +453,9 @@ sqlite3_stmt* KnowledgeStore::prepare_cached(const std::string& sql) {
 }
 
 int KnowledgeStore::execute(const std::string& sql, const std::vector<std::string>& params) {
+    // Same rule as execute_list(): the whole prepare/bind/step/reset cycle
+    // runs under the store's recursive mutex (see the class comment).
+    std::lock_guard<std::recursive_mutex> guard(mutex_);
     if (!db_) return SQLITE_ERROR;
 
 #ifdef AI_TOOLS_DEBUG
@@ -505,6 +520,9 @@ std::vector<std::vector<std::string>> KnowledgeStore::query(const std::string& s
 }
 
 std::vector<std::vector<std::string>> KnowledgeStore::query_list(const std::string& sql, const ParamList& params) {
+    // Same rule as execute_list(): the whole read cycle runs under the store's
+    // recursive mutex, so one connection stays safe under parallel dispatch.
+    std::lock_guard<std::recursive_mutex> guard(mutex_);
     std::vector<std::vector<std::string>> results;
     last_query_failed_ = false;
 
@@ -576,6 +594,7 @@ std::vector<std::vector<std::string>> KnowledgeStore::query(const std::string& s
 }
 
 std::string KnowledgeStore::get_error() const {
+    std::lock_guard<std::recursive_mutex> guard(mutex_);
     return error_;
 }
 

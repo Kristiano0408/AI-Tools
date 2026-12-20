@@ -220,6 +220,7 @@ std::string identity_of(const Candidate& c) {
 struct RawEdge {
     std::string source_symbol;
     std::string source_path;
+    std::string source_language;  // f.language of the source file (joined in read_edges)
     std::string target_symbol;
     std::string target_qualified; // "" when the column is NULL (legacy)
     std::string receiver;         // "" when NULL
@@ -236,9 +237,13 @@ struct RawEdge {
 // exact answer can never silently absorb fuzzy noise (plan Phase 4).
 Tier read_edges(knowledge_store::KnowledgeStore& store, const std::string& repo_id,
                 const std::string& query, bool outbound, std::vector<RawEdge>& edges) {
+    // f.language rides along on the same join: the per-edge language lookup
+    // that used to run once per edge (N+1) is gone — the language gate reads
+    // e.source_language instead of re-querying files per row.
     const std::string columns =
-        "SELECT d.source_symbol, d.source_path, d.target_symbol, d.target_qualified_symbol, "
-        "d.receiver_symbol, d.call_kind, d.call_line, d.arg_count, d.receiver_kind "
+        "SELECT d.source_symbol, d.source_path, f.language, d.target_symbol, "
+        "d.target_qualified_symbol, d.receiver_symbol, d.call_kind, d.call_line, "
+        "d.arg_count, d.receiver_kind "
         "FROM dependencies d ";
     // Live-file join (IDX-02): a tombstoned file's edges are not answerable
     // knowledge. Call edges record both endpoints in the same file (indexer.cpp),
@@ -324,16 +329,17 @@ Tier read_edges(knowledge_store::KnowledgeStore& store, const std::string& repo_
         if (rows.empty()) continue;
         for (const auto& r : rows) {
             RawEdge e;
-            if (r.size() >= 9) {
+            if (r.size() >= 10) {
                 e.source_symbol = r[0];
                 e.source_path = r[1];
-                e.target_symbol = r[2];
-                e.target_qualified = r[3];
-                e.receiver = r[4];
-                e.call_kind = r[5];
-                e.call_line = r[6].empty() ? -1 : to_int(r[6], -1);
-                e.arg_count = r[7].empty() ? -1 : to_int(r[7], -1);
-                e.receiver_kind = r[8];
+                e.source_language = r[2];
+                e.target_symbol = r[3];
+                e.target_qualified = r[4];
+                e.receiver = r[5];
+                e.call_kind = r[6];
+                e.call_line = r[7].empty() ? -1 : to_int(r[7], -1);
+                e.arg_count = r[8].empty() ? -1 : to_int(r[8], -1);
+                e.receiver_kind = r[9];
                 // A row written before the fact columns exist has NULL for all
                 // three. A grammar edge records target_qualified_symbol AND
                 // classifies every receiver (cpp_parser's call_site always sets
@@ -666,17 +672,12 @@ CallGraphResult query_call_graph(knowledge_store::KnowledgeStore& store, const s
 
         PERF_COUNTER("call_resolver.edge");
 
-        // Every lookup is keyed on the edge's own FILE language: a Python or
-        // regex-edge never resolves through a type rule even when a same-named
-        // C++ symbol exists (the gate below lives inside Resolver).
-        const std::string caller_language = [&store, &repo_id, &e]() -> std::string {
-            auto rows = store.query(
-                "SELECT language FROM files WHERE repo_id = ? AND path = ? AND is_deleted = 0 LIMIT 1",
-                repo_id, e.source_path);
-            if (rows.empty() || rows[0].empty()) return "";
-            return rows[0][0];
-        }();
-        Resolver resolver(cache, caller_language);
+        // The language gate is keyed on the edge's own FILE language: a Python
+        // or regex-edge never resolves through a type rule even when a
+        // same-named C++ symbol exists (the gate below lives inside Resolver).
+        // read_edges() joins files and carries f.language on the row, so this
+        // is a field read — no per-edge query.
+        Resolver resolver(cache, e.source_language);
 
         // §1 legacy: a row without the call-site fact columns never resolves —
         // its very existence predates the facts. Distinct from `unresolved`,

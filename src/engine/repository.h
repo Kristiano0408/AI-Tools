@@ -59,9 +59,11 @@ bool repository_exists(const std::string& repo_id);
 // change invalidates the cache automatically instead of answering from the
 // previous directory's connections.
 //
-// The cached store is shared by ONE caller at a time (the MCP server is
-// single-threaded on stdio): the connection is never used concurrently, so
-// SQLite's thread-safety mode is not load-bearing here.
+// The cached store may be used by SEVERAL callers at once: the MCP server
+// dispatches tool calls on worker threads (see server.cpp), and two calls on
+// the same repository share the cached connection. KnowledgeStore serializes
+// every statement on its own mutex (see knowledge_store.h), so the
+// connection is safe; SQLite's thread-safety mode is not load-bearing here.
 
 // The registry connection, opened once on first use per data directory.
 knowledge_store::KnowledgeStore& registry_store();

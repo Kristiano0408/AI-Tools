@@ -131,6 +131,44 @@ int run_index_parallel_tests() {
             "SELECT status, files_indexed, files_total, full_index_covered FROM indexing_state WHERE repo_id = ?",
             parallel_repo.repo_id);
         check(serial_state == parallel_state, "coverage state matches between serial and parallel scans");
+
+        const fs::path venv_root = parallel_root / ".venv" / "lib" / "site-packages";
+        fs::create_directories(venv_root);
+        const std::string dependent_path = (parallel_root / "main.cpp").string();
+        knowledge_store::KnowledgeStore::Transaction seed_tx(parallel_store, "seed_excluded_files");
+        bool seeded = !seed_tx.begin_failed();
+        for (int i = 0; seeded && i < 401; ++i) {
+            const std::string path = (venv_root / ("package_" + std::to_string(i) + ".py")).string();
+            write_file(path, "def package_value(): return 1\n");
+            seed_tx.exec(
+                "INSERT INTO files (repo_id, path, content_hash, language, file_type) "
+                "VALUES (?, ?, 'legacy-hash', 'python', 'source')",
+                parallel_repo.repo_id, path);
+            seed_tx.exec(
+                "INSERT INTO dependencies (repo_id, source_path, target_path, dep_type, dep_direction) "
+                "VALUES (?, ?, ?, 'import', 'out')",
+                parallel_repo.repo_id, dependent_path, path);
+        }
+        if (seeded) seeded = seed_tx.commit();
+        check(seeded, "legacy excluded-file records and dependent edges are seeded");
+
+        if (seeded) {
+            const auto reconciliation = indexer::index_repository(parallel_store, parallel_repo.repo_id);
+            check(reconciliation.ok && reconciliation.files_reconciled == 401,
+                  "excluded venv files are reconciled across multiple SQL batches");
+            check(reconciliation.dependents_invalidated == 1,
+                  "a dependent of multiple deleted files is invalidated once");
+            const auto tombstones = parallel_store.query(
+                "SELECT COUNT(*) FROM files WHERE repo_id = ? AND path LIKE ? AND is_deleted = 1",
+                parallel_repo.repo_id, (venv_root / "%").string());
+            check(!tombstones.empty() && tombstones[0][0] == "401",
+                  "all excluded venv records become tombstones");
+            const auto remaining_edges = parallel_store.query(
+                "SELECT COUNT(*) FROM dependencies WHERE repo_id = ? AND target_path LIKE ?",
+                parallel_repo.repo_id, (venv_root / "%").string());
+            check(!remaining_edges.empty() && remaining_edges[0][0] == "0",
+                  "edges to excluded venv files are removed");
+        }
     }
 
     unsetenv("AI_TOOLS_INDEX_WORKERS");
